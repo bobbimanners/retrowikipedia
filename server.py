@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.9: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.9.1: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import posixpath
@@ -1005,7 +1005,7 @@ def a2_article(backend, mode, query, width):
     return mode, query, links, body
 
 
-def a2_page(backend, operation, width, section, query):
+def a2_page(backend, operation, width, section, query, rows=A2_ROWS):
     if width not in (40, 80):
         raise RequestError("Apple II width must be 40 or 80")
     fields = section.split(":")
@@ -1024,7 +1024,7 @@ def a2_page(backend, operation, width, section, query):
         if target.startswith("@image:"):
             return b"A2I\n" + render_dhgr(backend.image(target[7:]))
         if target.startswith("@line:"):
-            page = int(target[6:]) // A2_ROWS
+            page = int(target[6:]) // rows
         elif target.startswith("@anchor:"):
             raise RequestError("Reference target not available")
         else:
@@ -1032,13 +1032,13 @@ def a2_page(backend, operation, width, section, query):
             page = 0
     if len(query.encode("utf-8")) > A2_QUERY_MAX or any(ord(c) < 32 for c in query):
         raise RequestError("Apple II article path too long or invalid")
-    pages = max(1, (len(body) + A2_ROWS - 1) // A2_ROWS)
+    pages = max(1, (len(body) + rows - 1) // rows)
     if pages > 65535 or page >= pages:
         raise RequestError("No such page")
-    page_lines = body[page * A2_ROWS:(page + 1) * A2_ROWS]
+    page_lines = body[page * rows:(page + 1) * rows]
     # ASCII body; canonical path retained in UTF-8 for exact lookups.
     return ("A2P %s %d %d\n%s\n" % (mode, page, pages, query)).encode("utf-8") + (
-        "\n".join(page_lines + [""] * (A2_ROWS - len(page_lines))) + "\n").encode("ascii")
+        "\n".join(page_lines + [""] * (rows - len(page_lines))) + "\n").encode("ascii")
 
 
 def process(backend, request):
@@ -1047,9 +1047,10 @@ def process(backend, request):
         raise RequestError("Expected WIKI/1 request (7 tab-separated fields)")
     _, mode, encoding, style, width, section, query = fields
     if mode in ("A2PAGE", "A2FOLLOW"):
-        if encoding != "ASCII" or style != "PLAIN" or width not in ("40", "80"):
-            raise RequestError("Apple II requests require ASCII PLAIN 40/80")
-        return a2_page(backend, mode, int(width), section, query)
+        if encoding != "ASCII" or style not in ("PLAIN", "PLAIN22") or width not in ("40", "80"):
+            raise RequestError("Apple II requests require ASCII PLAIN/PLAIN22 40/80")
+        return a2_page(backend, mode, int(width), section, query,
+                       22 if style == "PLAIN22" else A2_ROWS)
     if mode == "DHGR":
         if encoding != "ASCII" or style != "PLAIN" or width != "0" or section or not query:
             raise RequestError("DHGR requires ASCII PLAIN 0 and an image path")

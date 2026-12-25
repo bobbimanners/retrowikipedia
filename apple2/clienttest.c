@@ -15,7 +15,8 @@ static uint8_t aux_memory[65536];
 const char *net_error,*net_phase;
 uint8_t net_sr,net_ir,config_stage;
 uint8_t config_read(void){return 0;}
-uint8_t test_key(void){return ' ';}
+static uint8_t fake_key=' ';
+uint8_t test_key(void){return fake_key;}
 void copy_aux(void)
 {
     memcpy(aux_memory+0x4000,shadow_low,SHADOW_LOW);
@@ -42,23 +43,34 @@ int main(void)
 {
     static const char body[]="A2P PATH 0 2\nToronto\n"
                              "ABC [L1]\n\n\n\n\n\n\n\n\n\n"
-                             "\n\n\n\n\n\n\n\n\n\n";
+                             "\n\n\n\n\n\n\n\n\n\n"
+                             "PENULTIMATE\nLAST ROW\n";
     static uint8_t picture[16388];
     Nav n;
     uint16_t a,i;
     memset(&n,0,sizeof n);n.mode=GET;strcpy(n.query,"Toronto");
     framed(body,sizeof body-1,"OK");
     assert(fetch(&n,0)==1 && closed);
-    assert(!strcmp(sent,"WIKI/1\tA2PAGE\tASCII\tPLAIN\t80\tGET:0\tToronto\n"));
+    assert(!strcmp(sent,"WIKI/1\tA2PAGE\tASCII\tPLAIN22\t80\tGET:0\tToronto\n"));
     assert(n.mode==PATH&&n.page==0&&n.pages==2&&!strcmp(n.query,"Toronto"));
     a=0x480; /* text row 1; even chars AUX, odd MAIN */
     assert(aux_memory[a]==('A'|128)&&test_memory[a]==('B'|128));
     assert(aux_memory[a+1]==('C'|128));
+    /* Recovered rows are text, bottom row is inverse, not flashing. */
+    assert(aux_memory[0x6d0]==('P'|128)); /* row 21 */
+    assert(aux_memory[0x750]==('L'|128)); /* row 22 */
+    assert(aux_memory[0x7d0]==('S'&63)&&test_memory[0x7d0]==('P'&63));
+    for(i=0;i<40;i++)assert(aux_memory[0x7d0+i]<64&&test_memory[0x7d0+i]<64);
+    fake_key=27;
+    assert(!prompt("LINK NUMBER:",line,5,0));
+    assert(aux_memory[0x6d0]==('P'|128)&&aux_memory[0x750]==('L'|128));
+    fake_key=' ';
+    footer(&n);
     memcpy(picture,"A2I\n",4);
     for(i=0;i<8192;i++){picture[4+i]=(uint8_t)(i&127);picture[8196+i]=(uint8_t)((i+1)&127);}
     framed(picture,sizeof picture,"OK");
     assert(fetch(&n,1)==2 && copied==1 && closed);
-    assert(!strcmp(sent,"WIKI/1\tA2FOLLOW\tASCII\tPLAIN\t80\tPATH:0:1\tToronto\n"));
+    assert(!strcmp(sent,"WIKI/1\tA2FOLLOW\tASCII\tPLAIN22\t80\tPATH:0:1\tToronto\n"));
     assert(!memcmp(screens,picture+4,8192));
     assert(!memcmp(aux_memory+0x4000,picture+8196,8192));
     assert(aux_memory[a]==('A'|128)&&test_memory[a]==('B'|128)); /* text survived */

@@ -346,6 +346,85 @@ class Integration(unittest.TestCase):
         self.assertNotIn(b"SECTIONS", plain)
         self.assertNotIn(b"Image:", plain)
 
+    def test_apple2_page_protocol(self):
+        def request(op, section, query, width=80, style="PLAIN"):
+            return server.process(Fixture(), ("WIKI/1\t%s\tASCII\t%s\t%d\t%s\t%s\n" %
+                                  (op, style, width, section, query)).encode())
+        for width in (40, 80):
+            response = request("A2PAGE", "GET:0", "Toronto", width)
+            lines = response.decode().splitlines()
+            self.assertEqual(lines[0].split()[:3], ["A2P", "PATH", "0"])
+            self.assertEqual(lines[1], "Toronto")
+            self.assertEqual(len(lines), 22)
+            self.assertTrue(all(len(line) <= width for line in lines[2:]))
+            follow = request("A2FOLLOW", "PATH:0:1", "Toronto", width)
+            self.assertIn(b"City_Hall\n", follow)
+            self.assertIn(b"Municipal building", follow)
+            response = request("A2PAGE", "SEARCH:0", "city", width)
+            self.assertIn(b"A2P SEARCH 0", response)
+            self.assertIn(b"[L1]", response)
+            self.assertIn(b"A2P PATH 0", request("A2FOLLOW", "SEARCH:0:1", "city", width))
+        for width in (40, 80):
+            _, _, _, body = server.a2_article(Fixture(), "GET", "Toronto", width)
+            pages = (len(body) + 21) // 22
+            for page in range(pages):
+                lines = request("A2PAGE", "GET:%d" % page, "Toronto",
+                                width, "PLAIN22").decode().splitlines()
+                self.assertEqual(lines[0], "A2P PATH %d %d" % (page, pages))
+                expected = body[page * 22:(page + 1) * 22]
+                self.assertEqual(lines[2:], expected + [""] * (22 - len(expected)))
+                self.assertEqual(len(lines), 24)
+            follow = request("A2FOLLOW", "PATH:0:1", "Toronto", width, "PLAIN22")
+            self.assertIn(b"City_Hall\n", follow)
+            self.assertEqual(len(follow.decode().splitlines()), 24)
+            _, _, links, _ = server.a2_article(Fixture(), "GET", "Navigation", width)
+            source_page = int(links[0][6:]) // 22
+            follow = request("A2FOLLOW", "PATH:0:1", "Navigation", width, "PLAIN22")
+            self.assertEqual(int(follow.splitlines()[0].split()[2]), source_page)
+            self.assertIn(b"A source.", follow)
+            picture = request("A2FOLLOW", "PATH:0:2", "Navigation", width, "PLAIN22")
+            self.assertEqual(picture[:4], b"A2I\n")
+            self.assertEqual(len(picture), 16388)
+        # Citation jumps stay on the current article, to the page holding the note.
+        nav = request("A2PAGE", "GET:0", "Navigation", 40)
+        self.assertIn(b"[L1]", nav)
+        follow = request("A2FOLLOW", "PATH:0:1", "Navigation", 40)
+        self.assertIn(b"A source.", follow)
+        picture = request("A2FOLLOW", "PATH:0:2", "Navigation", 40)
+        self.assertEqual(picture[:4], b"A2I\n")
+        self.assertEqual(len(picture), 16388)
+        dhgr = request("DHGR", "", "I/test.png", 0)
+        self.assertEqual(picture[4:], dhgr)
+        with self.assertRaises(server.RequestError):
+            request("A2PAGE", "PATH:9999", "Toronto")
+        with self.assertRaises(server.RequestError):
+            request("A2FOLLOW", "PATH:0:4096", "Toronto")
+        self.assertIn(b"A2P PATH 0", request("A2PAGE", "RANDOM:0", ""))
+        self.assertIn(b"A2P TITLES 0", request("A2PAGE", "TITLES:0", "Tor"))
+
+    def test_dhgr_bank_layout(self):
+        from PIL import Image
+        from io import BytesIO
+        im = Image.new("RGB", (256, 192), "black")
+        # White left half and top half: catches horizontal bank order
+        # and interleaved HGR scanline layout.
+        im.paste("white", (0, 0, 128, 96))
+        buf = BytesIO()
+        im.save(buf, format="PNG")
+        result = server.render_dhgr(buf.getvalue())
+        self.assertEqual(len(result), 16384)
+        self.assertTrue(all(x < 128 for x in result))
+        main, aux = result[:8192], result[8192:]
+        for y in (0, 1, 7, 8, 63, 64, 95, 96, 127, 128, 191):
+            row = ((y & 7) << 10) + ((y & 56) << 4) + (y >> 6) * 40
+            expected = 127 if y < 96 else 0
+            self.assertEqual(main[row], expected)
+            self.assertEqual(aux[row], expected)
+            self.assertEqual(main[row + 39], 0)
+            self.assertEqual(aux[row + 39], 0)
+        self.assertEqual(main[120:128], bytes(8))
+        self.assertEqual(aux[120:128], bytes(8))
+
     def test_bitmap_format(self):
         from PIL import Image
         from io import BytesIO

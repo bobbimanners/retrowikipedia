@@ -18,7 +18,7 @@ extern uint8_t test_key(void);
 #define PAGE_BYTES 8192
 #define SHADOW_LOW 0x1600
 #define QUERY_MAX 255
-#define ROWS 20
+#define ROWS 22
 #define HISTORY 6
 
 /* Identical reservations to the proven RetroMap linker layout.
@@ -57,11 +57,18 @@ static HIGH void graphics_mode(void)
     SW(0xc000); SW(0xc002); SW(0xc004);
     SW(0xc00d); SW(0xc055); SW(0xc057); SW(0xc05e); SW(0xc052); SW(0xc050);
 }
-static HIGH uint8_t normal(uint8_t c)
+/* Apple II inverse uppercase/symbols occupy $00-$3F, not ASCII
+ * with bit 7 cleared (which would flash $40-$7F). Keep input text
+ * normal video to preserve lowercase and the exact query spelling. */
+static HIGH uint8_t screen_code(uint8_t c,uint8_t inverse)
 {
-    return (c<32 || c>126 ? '?' : c)|128;
+    if(c<32||c>126)c='?';
+    if(!inverse)return c|128;
+    if(c>='a'&&c<='z')c-=32;
+    if(c>95)c='?';
+    return c&63;
 }
-static HIGH void textline(uint8_t row,const char *p)
+static HIGH void write_line(uint8_t row,const char *p,uint8_t inverse)
 {
     volatile uint8_t *out;
     uint8_t i,c;
@@ -70,20 +77,28 @@ static HIGH void textline(uint8_t row,const char *p)
     out=&IO(auxaddr);
     if(columns==80) {
         for(i=0;i<40;i++) {
-            c=*p?(uint8_t)*p++:' '; auxtext[i]=normal(c);
-            c=*p?(uint8_t)*p++:' '; out[i]=normal(c);
+            c=*p?(uint8_t)*p++:' '; auxtext[i]=screen_code(c,inverse);
+            c=*p?(uint8_t)*p++:' '; out[i]=screen_code(c,inverse);
         }
         copy_text_aux();
     } else {
-        for(i=0;i<40;i++) { c=*p?(uint8_t)*p++:' '; out[i]=normal(c); }
+        for(i=0;i<40;i++) { c=*p?(uint8_t)*p++:' '; out[i]=screen_code(c,inverse); }
     }
+}
+static HIGH void textline(uint8_t row,const char *p)
+{
+    write_line(row,p,0);
+}
+static HIGH void statusline(const char *p)
+{
+    write_line(23,p,1);
 }
 static HIGH void clear(void)
 {
     uint8_t i;
     for(i=0;i<24;i++)textline(i,"");
 }
-void net_progress(const char *s) { textline(23,s); }
+void net_progress(const char *s) { statusline(s); }
 static HIGH uint8_t key(void)
 {
 #ifdef UI_TEST
@@ -210,9 +225,7 @@ static HIGH void footer(const Nav *n)
     while(*q && p-line<columns)*p++=*q++;
     *p=0;
     textline(0,line);
-    textline(21,"SPACE/N NEXT   P PREV   B/F HISTORY");
-    textline(22,"O OPEN  S SEARCH  T TITLES  L LINK");
-    textline(23,"? HELP  A RANDOM  R REFRESH  Q QUIT");
+    statusline("SPC/N NEXT  P PREV  B/F HIST  O OPEN  S SEARCH  T TITLES  L LINK  ? HELP  Q QUIT");
 }
 /* Return 1 for an article page, 2 for an image, or 0 for error.
  * A2FOLLOW resolves global link IDs on the server without a large
@@ -222,15 +235,15 @@ static HIGH int fetch(Nav *n,uint16_t link)
     char *p;
     uint8_t row;
     error[0]=0;net_error=NULL;rxpos=rxlen=0;remaining=0;
-    p=append(request,link?"WIKI/1\tA2FOLLOW\tASCII\tPLAIN\t":"WIKI/1\tA2PAGE\tASCII\tPLAIN\t");
+    p=append(request,link?"WIKI/1\tA2FOLLOW\tASCII\tPLAIN22\t":"WIKI/1\tA2PAGE\tASCII\tPLAIN22\t");
     p=decimal(p,columns);*p++='\t';
     p=append(p,modes[n->mode]);*p++=':';p=decimal(p,n->page);
     if(link){*p++=':';p=decimal(p,link);}
     *p++='\t';p=append(p,n->query);*p++='\n';*p=0;
-    textline(23,"CONNECTING... ESC CANCELS");
+    statusline("CONNECTING... ESC CANCELS");
     if(!net_open())goto fail;
     if(!net_send((const uint8_t *)request,(uint16_t)(p-request)))goto fail;
-    textline(23,"RECEIVING... ESC CANCELS");
+    statusline("RECEIVING... ESC CANCELS");
     if(!response()||!readline(1))goto fail;
     if(!strcmp(line,"A2I")) {
         if(remaining!=16384UL)goto fail;
@@ -238,7 +251,7 @@ static HIGH int fetch(Nav *n,uint16_t link)
            !body_read(shadow_low,SHADOW_LOW)||
            !body_read(screens+PAGE_BYTES,PAGE_BYTES-SHADOW_LOW))goto fail;
         net_close();
-        textline(23,"COPYING DHGR... ANY KEY RETURNS");
+        statusline("COPYING DHGR... ANY KEY RETURNS");
         copy_aux();graphics_mode();(void)key();text_mode();
         return 2;
     }
@@ -265,13 +278,17 @@ static HIGH void push(const Nav *n)
 /* First key may be a digit when a link number is typed directly. */
 static HIGH int prompt(const char *label,char *out,uint16_t max,uint8_t first)
 {
-    uint16_t n=0;
-    uint8_t c;
+    uint16_t n=0,tail;
+    uint8_t c,available;
+    char display[81],*p;
     out[0]=0;
     if(first){out[n++]=(char)first;out[n]=0;}
-    textline(21,label);textline(23,"RETURN ACCEPTS   ESC CANCELS");
     for(;;) {
-        textline(22,out+(n>=columns?n-columns+1:0));
+        p=append(display,label);*p++=' ';
+        available=columns-(uint8_t)(p-display)-1;
+        tail=n>available?n-available:0;
+        p=append(p,out+tail);*p++='_';*p=0;
+        textline(23,display);
         c=key();
         if(c==27)return 0;
         if(c==13)return n!=0;
@@ -282,7 +299,7 @@ static HIGH int prompt(const char *label,char *out,uint16_t max,uint8_t first)
 static HIGH void help(void)
 {
     clear();
-    textline(0,"RETROWIKI A2 0.9 - UTHERNET II");
+    textline(0,"RETROWIKI A2 0.9.2 - UTHERNET II");
     textline(2,"O: OPEN ARTICLE       S: FULL TEXT SEARCH");
     textline(3,"T: TITLE SUGGESTIONS  A: RANDOM ARTICLE");
     textline(5,"SPACE/N/^F: NEXT PAGE    P/^B: PREVIOUS PAGE");
@@ -292,18 +309,18 @@ static HIGH void help(void)
     textline(11,"R: REFRESH   ?: HELP    Q: QUIT");
     textline(12,"ESC CANCELS NETWORK REQUEST OR INPUT");
     textline(14,"OFFLINE WIKIPEDIA VIA RETROWIKI SERVER");
-    textline(23,"ANY KEY: RETURN");(void)key();
+    statusline("ANY KEY: RETURN");(void)key();
 }
 static HIGH void idle_screen(void)
 {
-    clear();textline(0,"RETROWIKI A2 0.9");
+    clear();textline(0,"RETROWIKI A2 0.9.2");
     textline(2,"O OPEN ARTICLE   S SEARCH WIKIPEDIA");
     textline(3,"T TITLE SEARCH   A RANDOM   Q QUIT");
+    statusline("O OPEN  S SEARCH  T TITLES  A RANDOM  ? HELP  Q QUIT");
 }
 static HIGH void failed(void)
 {
-    textline(21,error);textline(22,"R REFRESH OR O OPEN ANOTHER ARTICLE");
-    textline(23,"Q QUIT  ? HELP");
+    statusline(error);
 }
 static HIGH void run(void)
 {
@@ -341,7 +358,7 @@ static HIGH void run(void)
                 if(prompt("LINK NUMBER:",line,5,c=='L'?0:c)) {
                     p=line;
                     if(parse_number(&p,&v)&&!*p&&v>=1&&v<=4096){link=(uint16_t)v;action=1;}
-                    else textline(23,"INVALID LINK NUMBER");
+                    else statusline("INVALID LINK NUMBER");
                 } else footer(&history[hist_pos]);
             }
         }

@@ -1,4 +1,4 @@
-# RetroWiki 0.9
+# RetroWiki 0.9.1
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -371,14 +371,14 @@ the same optional metadata frame but no links or sections. Both local
 jump targets and sections are relative to the rendered page at the
 requested width. Re-request when width changes.
 
-## Apple II client (0.9)
+## Apple II client (0.9.1)
 
 See [apple2/README.md](apple2/README.md) for the initial ProDOS 8,
 enhanced //e and Uthernet-II client. It uses 80-column paginated text,
 search/link navigation and server-rendered monochrome DHGR images.
 Build on the same LLVM-MOS SDK used for RetroMap; the host tests are
-available via make -C apple2 test. The actual 6502 link and hardware
-test remain to be performed.
+available via make -C apple2 test. Version 0.9 was tested on real Apple II
+hardware by the author; 0.9.1 has not yet been built or tested on the target.
 
 ## Tests
 
@@ -398,6 +398,9 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
+Version 0.9.1 adds a single inverse-video navigation bar, 22 article rows,
+and single-line prompts on the Apple II. The existing 20-row protocol
+remains supported for 0.9 clients.
 Version 0.9 adds the Apple II paginated protocol, monochrome DHGR conversion,
 and a ProDOS / Uthernet-II client.
 Version 0.8.1 launches external viewers asynchronously.

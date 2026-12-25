@@ -2,7 +2,7 @@
 slot=5
 mode=dhcp
 mac=02:52:57:00:00:01
-server=192.168.10.3
+server=192.168.1.10
 port=8086
 # For static mode uncomment and edit:
 #mode=static

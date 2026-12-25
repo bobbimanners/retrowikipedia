@@ -19,8 +19,11 @@ RETROWIKI.CFG\#040000: RETROWIKI.CFG
 
 clienttest: clienttest.c retrowiki.c config.c config.h w5100.h
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -o $@ clienttest.c config.c
-test: clienttest
+nettest: nettest.c w5100.c config.c config.h w5100.h
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -DNET_TEST -o $@ nettest.c w5100.c config.c
+test: clienttest nettest
 	./clienttest
+	./nettest
 
 clean:
-	rm -f WIKI.SYSTEM WIKI.SYSTEM.elf 'WIKI.SYSTEM#FF2000' retrowiki.map clienttest
+	rm -f WIKI.SYSTEM WIKI.SYSTEM.elf 'WIKI.SYSTEM#FF2000' retrowiki.map clienttest nettest

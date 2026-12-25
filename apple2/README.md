@@ -1,4 +1,4 @@
-# RetroWiki A2 0.9
+# RetroWiki A2 0.9.2
 
 Initial Apple //e client for the RetroWiki server. Intended for an enhanced
 Apple //e with 128 KiB RAM, ProDOS 8, Uthernet-II (W5100), and a monitor
@@ -33,8 +33,8 @@ separate machines). The W5100 is reset on startup.
 
 **Toolchain status:** native C and Python tests pass; the LLVM-MOS
 compiler and Apple II hardware/emulator are not present in the
-development workspace. The first actual ProDOS link and run need to be
-verified. No executable or disk image is included in this source-only
+development workspace. Versions 0.9 and 0.9.1 were tested on real hardware by the author; this update
+has not yet been built or tested on the target. No executable or disk image is included in this source-only
 release. If the linker rejects the memory layout, retain the linker
 assertions rather than removing them.
 
@@ -47,7 +47,7 @@ used by RetroMap. The client checks the key graphics addresses at runtime.
 
 ## Server
 
-On the modern host, use RetroWiki 0.9 and your usual archive:
+On the modern host, use RetroWiki 0.9.1 or later and your usual archive:
 
     python3 server.py --bind 0.0.0.0 /data/wikipedia/wikipedia_en_all_maxi_2026-08.zim
 
@@ -57,8 +57,10 @@ python3-pil if you prefer distro packages.
 
 ## Reading
 
-The article viewer uses 80-column text, a page header, 20 article rows,
-and a three-line keyboard footer. Each page is requested independently,
+The article viewer uses 80-column text, a page header, 22 article rows,
+and a single inverse-video keyboard footer. Press ? for the full help
+screen. Input prompts temporarily replace this footer without overwriting
+article text. Each page is requested independently,
 so even very extensive articles do not require additional Apple II memory.
 
 | Key | Action |
@@ -97,9 +99,11 @@ preserving the text screen holes.
 One byte-counted WIKI/1 request/response per TCP connection. All
 fields are tab-separated and LF-terminated.
 
-    WIKI/1<TAB>A2PAGE<TAB>ASCII<TAB>PLAIN<TAB>80<TAB>GET:0<TAB>Toronto<LF>
-    WIKI/1<TAB>A2FOLLOW<TAB>ASCII<TAB>PLAIN<TAB>80<TAB>PATH:0:123<TAB>Toronto<LF>
+    WIKI/1<TAB>A2PAGE<TAB>ASCII<TAB>PLAIN22<TAB>80<TAB>GET:0<TAB>Toronto<LF>
+    WIKI/1<TAB>A2FOLLOW<TAB>ASCII<TAB>PLAIN22<TAB>80<TAB>PATH:0:123<TAB>Toronto<LF>
 
+PLAIN22 selects the 22-row layout; PLAIN still selects the original
+20-row layout for 0.9 clients. Update the server before using 0.9.1.
 The width is 40 or 80 (the Apple II client currently uses 80). The
 SECTION field carries MODE:zero-based-page[:link-number]. MODE is
 GET, PATH, SEARCH, TITLES, or RANDOM (empty query for RANDOM).
@@ -107,7 +111,7 @@ For a successful text request, the standard OK byte frame contains:
 
     A2P PATH 0 42<LF>
     Toronto<LF>
-    ... exactly 20 ASCII article lines, padded with blank lines ...
+    ... exactly 22 ASCII article lines, padded with blank lines ...
 
 The first line contains the canonical mode, page index, page count.
 The second contains the canonical UTF-8 query; send it unchanged for
@@ -137,6 +141,8 @@ first version holds no per-client sessions and makes no second index.
     cd ..
     make test        # Python protocol and renderer tests, plus Linux pager
 
-The native test fragments TCP reads, checks text main/aux placement,
+The native W5100 register test simulates final data arriving with TCP FIN,
+ring-buffer wraparound, premature EOF, timeout and cancellation.
+The native client test fragments TCP reads, checks text main/aux placement,
 binary DHGR transfer, history and malformed replies. It does not
 emulate the 6502 or the actual soft switches and assembler routines.
