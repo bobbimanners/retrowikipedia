@@ -1,4 +1,4 @@
-# RetroWiki 0.2
+# RetroWiki 0.3
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -32,8 +32,8 @@ alongside kiwix-serve because the two programs read the same ZIM file.
 
 ## Client (modern or ancient Linux)
 
-Requires a C compiler, make, ordinary Unix sockets and a pager (less
-recommended, more fallback). No libzim, Python, ncurses, or other
+Requires a C compiler, make and ordinary Unix sockets/termios. The pager
+is now built in. No less, libzim, Python, ncurses, or other
 third-party libraries needed. Build **on each target machine**; the binary
 built on current Linux will not run on an old libc.
 
@@ -83,7 +83,7 @@ names; article names may be quoted or supplied as several arguments.
 Lookup tries the exact title, common capitalization and path variants,
 then a matching title suggestion. A failed lookup suggests using search.
 Search results show titles (and snippets where supported); use the title
-as the next lookup. No interactive hyperlink browser yet.
+as the next lookup, or follow the numbered results in the interactive pager.
 
 ### Display and pager
 
@@ -91,14 +91,17 @@ as the next lookup. No interactive hyperlink browser yet.
   Styled title, headings, facts, captions and references on recognized
   ANSI-compatible terminals. Prose is capped at 112 columns, with smaller
   or no margins on narrow screens.
-  Locale determines UTF-8 vs ASCII. The client uses less or more, so
-  Space / b / arrows / /search / n / q behave as in a man page with less.
+  Locale determines UTF-8 vs ASCII. When both stdin and stdout are
+  terminals and TERM is ANSI-compatible, the built-in pager is used.
+  Otherwise output is streamed without interactive navigation.
 - Pipe/file: no ANSI, no pager, no fixed width; one line per text block
-  where possible. This is intentional to make grep/awk usable.
+  where possible, no numbered links or browsing metadata. This is
+  intentional to make grep/awk usable.
 - ASCII fallback transliterates common accented characters and symbols;
   scripts without an ASCII equivalent become question marks.
 - Width is negotiated once per request; a pager can rewrap narrower
-  windows, but full server reflow after resizing needs a new request.
+  windows: the native pager requests fresh server formatting on SIGWINCH
+  and approximately preserves the reading position.
 - Paragraphs, headings, nested lists, captions, and simple tables/infobox
   rows are supported. Lead infoboxes follow the introductory prose.
   Infobox labels and values line up at normal terminal widths (with hanging
@@ -117,11 +120,47 @@ Overrides:
     wiki --utf8 --color Toronto
     wiki --no-pager Toronto
 
-WIKI_PAGER overrides PAGER; an empty WIKI_PAGER disables the pager.
-The default is less -R for ANSI or less for plain text, falling back to
-more if less isn't installed. NO_COLOR disables automatic color.
+The native pager replaces less and more; PAGER and WIKI_PAGER are no
+longer used. Use --no-pager to bypass it even on a terminal. NO_COLOR
+disables automatic color, but navigation remains available on a capable
+terminal.
 LC_ALL=C forces the ASCII fallback (unless --utf8 is specified).
 --color can explicitly force styling even in a pipeline.
+
+### Native pager
+
+Article links are marked [L1], [L2], etc. Type the number and Enter to
+follow the link, or press l to view the article's link list. A repeated
+target uses the same number. Full-text and title search results are also
+followable. All navigation is local to the ZIM archive.
+
+| Key | Action |
+| --- | --- |
+| Space / f / Page Down | Next screen |
+| b / Page Up | Previous screen |
+| j / Down / Enter | Scroll down |
+| k / Up | Scroll up |
+| g / Home | Start |
+| G / End | End |
+| / | Find text in the current article |
+| n / N | Next / previous match |
+| l | Toggle link list |
+| digits, Enter | Follow numbered link |
+| B / Left / Backspace | Previous article (or leave link list) |
+| o | Open an article by title |
+| s | Search the Wikipedia index |
+| ? / h | Help |
+| q | Quit |
+
+Article history retains up to 32 destinations with their scroll positions.
+Returning to an article fetches it again rather than retaining all those
+articles in RAM. The active article is limited to an 8 MiB rendered
+response; use --no-pager for larger articles. In-article find is
+case-insensitive for ASCII characters, and matches within a rendered
+line. External URLs, citation anchors and same-page fragment links are not
+followed. A link to a different article with a fragment opens that article
+at the top. Unresolved links display the server error without losing your
+current article.
 
 ### Colour themes
 
@@ -144,8 +183,8 @@ The built-in themes use traditional 8-colour ANSI SGR sequences:
 | classic | white on blue | yellow major headings | cyan subheadings, facts, references |
 
 The three explicit themes paint the background of the article lines,
-including margins, when width is known. The pager's own status line and
-unused area below the article remain under the pager/terminal's control.
+including margins, when width is known. The native pager controls the status line and uses the chosen theme for
+the article and link list.
 Actual RGB colours depend on the terminal palette. The dark and light theme names also accept white-on-black and
 black-on-white, respectively.
 Plain mode and redirected stdout ignore the theme unless --color is
@@ -166,7 +205,8 @@ No field may contain tabs or newlines.
 - ENCODING: ASCII or UTF8.
 - STYLE: PLAIN, ANSI (auto), ANSI-DARK, ANSI-LIGHT or ANSI-CLASSIC.
   The three new styles require the v0.2 server. Existing v0.1 clients remain
-  compatible with the updated server.
+  compatible with the updated server. The native pager (v0.3) requires
+  a v0.3 server; streaming works with earlier versions.
 - WIDTH: 0 (unwrapped), or 10..512.
 - SECTION: empty except for SECTION.
 - QUERY: article title, archive path or search expression; empty for RANDOM.
@@ -186,6 +226,25 @@ escape sequences. The server closes the connection after the response.
 Maximum request 8192 bytes; maximum response 32 MiB. Clients can consume
 payload incrementally without allocating a complete article.
 
+### Optional interactive extension
+
+A v0.3 client requesting link metadata appends +LINKS to STYLE, for
+example ANSI-CLASSIC+LINKS or PLAIN+LINKS. The response still has the
+same OK byte count framing. Its payload begins with:
+
+    PAGE<TAB>canonical ZIM path (empty for searches)<LF>
+    LINKS<TAB>number of links<LF>
+    path<TAB>display label<LF>
+    ... exactly that many link rows ...
+    ... rendered article, including [L1] etc. ...
+
+Paths and metadata are UTF-8 even when the article's requested encoding
+is ASCII. Link IDs are implicit from line order, starting at 1. The
+client can follow a link using a PATH request with the exact returned
+path. Only links in the displayed article or search result are included,
+up to 4096. Legacy requests without +LINKS still return only text.
+The pager is a client implementation; no server-side session is required.
+
 ## Tests
 
     make test
@@ -204,15 +263,17 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
-Version 0.2 deliberately limits itself to the Unix man-style viewer.
-One archive per server; no authentication, session management, image
-conversion, interactive linked articles, or multi-archive selection yet.
+Version 0.3 adds interactive navigation to the Unix man-style viewer.
+One archive per server; no authentication, server session management,
+image conversion, or multi-archive selection yet.
 The renderer is intentionally server-side. New client display profiles
 and paginated fetch commands can be added without adding libzim or HTML
 parsing to those clients.
 
-The underlying libzim adapter is unchanged from v0.1, which was confirmed
-working against the user's Wikipedia ZIM. The new renderer has synthetic
-HTML/socket tests, including an actual pseudo-terminal test for detection
-and pager invocation. It has not been exercised here against the full
-Wikipedia archive or vintage Linux hardware.
+The underlying libzim adapter returns the canonical path in addition to
+the article title and HTML. Its basic lookup worked in v0.1 and v0.2
+against the user's Wikipedia ZIM. The link resolver and native pager now
+have synthetic HTML/socket and live pseudo-terminal tests, including
+following links, backtracking, in-page search, resize, and terminal
+restoration. Real archive link conventions and vintage Linux hardware
+remain to be checked.

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.2: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.3: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
+import posixpath
+from urllib.parse import urlsplit, unquote
 import re
 import socketserver
 import threading
@@ -90,6 +92,9 @@ INLINE_BREAK = {"br", "div", "p", "li", "dt", "dd", "tr", "td", "th",
 BLOCK_TAGS = INLINE_BREAK | {"blockquote", "pre", "hr", "h1", "h2", "h3",
                              "h4", "h5", "h6", "dl", "article", "main", "body"}
 MEDIA = {"img", "svg", "audio", "video", "object", "iframe"}
+LINK_MARKER = re.compile(r"\ue000(\d+)\ue001")
+VISIBLE_LINK = re.compile(r"\[L\d+\]")
+MAX_LINKS = 4096
 CITATION = re.compile(r"\[(?:\d+(?:\s*[,–-]\s*\d+)*|[a-z])\]")
 
 
@@ -97,7 +102,7 @@ def classes(el):
     return set(el.get("class", "").split())
 
 
-def inline(el, skip=()):
+def inline(el, skip=(), linker=None):
     """Keep inline siblings and punctuation together, but separate blocks."""
     if not isinstance(el.tag, str) or el.tag in MEDIA or el.tag in skip:
         return ""
@@ -114,15 +119,78 @@ def inline(el, skip=()):
                 parts.append(" ")
         if tag in INLINE_BREAK:
             parts.append(" ")
-        parts.append(inline(child, skip))
+        parts.append(inline(child, skip, linker))
         if tag in INLINE_BREAK:
             parts.append(" ")
         parts.append(child.tail or "")
         previous = child
-    return "".join(parts)
+    text = "".join(parts)
+    return text + linker(el, text) if linker and el.tag == "a" else text
 
 
-def article_blocks(source):
+class ArticleLinks:
+    def __init__(self, current_path):
+        self.path = current_path
+        self.links = []
+        self.indices = {}
+
+    def add(self, path, label):
+        if (not path or any(ord(c) < 32 or ord(c) == 127 for c in path)
+                or len(path.encode("utf-8")) > 4000):
+            return ""
+        if path not in self.indices:
+            if len(self.links) >= MAX_LINKS:
+                return ""
+            self.links.append((path, clean(label)[:256] or path[:256]))
+            self.indices[path] = len(self.links)
+        return " \ue000%d\ue001" % self.indices[path]
+
+    def anchor(self, el, label):
+        href = el.get("href", "")
+        if not clean(label) or not href or href.startswith("#") or classes(el) & {
+                "external", "new", "mw-redirectedfrom", "reference"}:
+            return ""
+        try:
+            url = urlsplit(href)
+        except ValueError:
+            return ""
+        if url.scheme or url.netloc or url.query or not url.path:
+            return ""
+        path = unquote(url.path)
+        if path.startswith("/wiki/"):
+            path = path[6:]
+        elif path.startswith("/"):
+            path = path.lstrip("/")
+        else:
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(self.path), path))
+        if path.startswith("../A/") and not self.path.startswith("A/"):
+            path = path[5:]
+        if (path.startswith(("../", "I/", "-/", "M/", "X/", "File:", "Special:"))
+                or path in (".", self.path)
+                or re.search(r"\.(?:png|jpe?g|svg|gif|webp|ogg|pdf|css|js)$", path, re.I)):
+            return ""
+        return self.add(path, label)
+
+    def finalize(self, blocks, encoding):
+        # Re-number by visible order after infobox reordering and section
+        # selection. Links removed by formatting do not appear in the menu.
+        mapping, selected = {}, []
+        def replace(match):
+            old = int(match.group(1))
+            if not 1 <= old <= len(self.links):
+                return ""
+            if old not in mapping:
+                mapping[old] = len(selected) + 1
+                selected.append(self.links[old - 1])
+            return "[L%d]" % mapping[old]
+        for b in blocks:
+            b.text = LINK_MARKER.sub(replace, b.text)
+            b.cells = tuple(LINK_MARKER.sub(replace, c) for c in b.cells)
+        return [(path, ascii_text(label) if encoding == "ASCII" else label)
+                for path, label in selected]
+
+
+def article_blocks(source, linker=None):
     root = html.fromstring(source)
     for el in list(root.iter()):
         if not isinstance(el.tag, str):
@@ -146,6 +214,9 @@ def article_blocks(source):
         root = bodies[0]
     blocks = []
 
+    def inl(el, skip=()):
+        return inline(el, skip, linker)
+
     def emit(kind, text="", level=0, cells=()):
         text = clean(text)
         cells = tuple(clean(c) for c in cells)
@@ -156,7 +227,7 @@ def article_blocks(source):
         info = bool(classes(el) & {"infobox", "infobox_v2", "infobox_v3"})
         for row in el.xpath("./caption|./tr|./thead/tr|./tbody/tr|./tfoot/tr"):
             if row.tag == "caption":
-                emit("infohead" if info else "caption", inline(row))
+                emit("infohead" if info else "caption", inl(row))
                 continue
             children = [c for c in row if c.tag in ("th", "td")]
             if info and (classes(row) & {"infobox-image", "infobox-map"} or
@@ -165,9 +236,9 @@ def article_blocks(source):
                 # Keep meaningful explicit captions, never the concatenation
                 # of image alternatives, map buttons and decorative labels.
                 for cap in row.xpath('.//figcaption|.//*[contains(concat(" ",normalize-space(@class)," ")," infobox-caption ")]'):
-                    emit("infocaption", inline(cap))
+                    emit("infocaption", inl(cap))
                 continue
-            cells = [clean(inline(c, skip=("table",))) for c in children]
+            cells = [clean(inl(c, skip=("table",))) for c in children]
             if not any(cells):
                 continue
             if info and len(cells) == 1:
@@ -181,11 +252,11 @@ def article_blocks(source):
             return
         tag, cls = el.tag.lower(), classes(el)
         if re.fullmatch(r"h[1-6]", tag):
-            emit("heading", inline(el), int(tag[1]))
+            emit("heading", inl(el), int(tag[1]))
         elif "hatnote" in cls or "dablink" in cls or el.get("role") == "note":
-            emit("note", inline(el))
+            emit("note", inl(el))
         elif tag == "p":
-            emit("paragraph", inline(el))
+            emit("paragraph", inl(el))
         elif tag in ("ul", "ol"):
             n = 0
             for child in el:
@@ -193,21 +264,21 @@ def article_blocks(source):
                     continue
                 n += 1
                 prefix = ("%d. " % n) if tag == "ol" else "* "
-                emit("list", prefix + inline(child, skip=("ul", "ol")), depth)
+                emit("list", prefix + inl(child, skip=("ul", "ol")), depth)
                 for c in child:
                     if c.tag in ("ul", "ol"):
                         walk(c, depth + 1)
         elif tag == "table":
             table(el)
         elif tag in ("figcaption", "caption") or cls & {"thumbcaption", "gallerytext"}:
-            emit("caption", inline(el))
+            emit("caption", inl(el))
         elif tag == "figure" or "thumb" in cls:
             for c in el.xpath('.//figcaption|.//*[contains(concat(" ",normalize-space(@class)," ")," thumbcaption ")]'):
                 walk(c, depth)
         elif tag in ("dt", "dd"):
-            emit("paragraph", inline(el))
+            emit("paragraph", inl(el))
         elif tag in ("pre", "blockquote"):
-            for line in inline(el).splitlines():
+            for line in inl(el).splitlines():
                 emit("quote", line)
         elif tag in MEDIA:
             return
@@ -226,7 +297,7 @@ def article_blocks(source):
                 else:
                     if child.tag == "br":
                         pending.append(" ")
-                    pending.append(inline(child))
+                    pending.append(inl(child))
                 pending.append(child.tail or "")
             emit("paragraph", "".join(pending))
 
@@ -256,6 +327,11 @@ THEMES = {
 }
 
 
+THEMES["ANSI"]["link"] = "1;4"
+THEMES["ANSI-DARK"]["link"] = "1;4;37;40"
+THEMES["ANSI-LIGHT"]["link"] = "1;4;30;47"
+THEMES["ANSI-CLASSIC"]["link"] = "1;33;44"
+
 def render(blocks, encoding, style, width):
     theme = THEMES.get(style)
     explicit = theme is not None and style != "ANSI"
@@ -277,8 +353,8 @@ def render(blocks, encoding, style, width):
         plain = " " * indent + text
         if theme:
             def cite(text, base_role):
-                return CITATION.sub(lambda m: sgr("citation") + m.group() +
-                                    sgr(base_role), text)
+                return VISIBLE_LINK.sub(lambda m: sgr("link") + m.group() + sgr(base_role),
+                    CITATION.sub(lambda m: sgr("citation") + m.group() + sgr(base_role), text))
             body = cite(plain, role)
             if label_length:
                 start = indent
@@ -440,7 +516,7 @@ class ZimBackend:
                 raise RequestError("Entry is not an HTML article")
             if item.size > MAX_RESPONSE:
                 raise RequestError("Article too large")
-            return entry.title, bytes(item.content).decode("utf-8", "replace")
+            return entry.title, bytes(item.content).decode("utf-8", "replace"), entry.path
 
 
 def process(backend, request):
@@ -450,6 +526,9 @@ def process(backend, request):
     _, mode, encoding, style, width, section, query = fields
     if mode not in ("GET", "PATH", "SEARCH", "TITLES", "SUMMARY", "CONTENTS", "SECTION", "RANDOM"):
         raise RequestError("Unknown operation")
+    browse = style.endswith("+LINKS")
+    if browse:
+        style = style[:-6]
     if encoding not in ("ASCII", "UTF8") or style not in ("PLAIN", *THEMES):
         raise RequestError("Unknown format")
     if not width.isdecimal() or int(width) not in range(0, 513) or 0 < int(width) < 10:
@@ -457,18 +536,24 @@ def process(backend, request):
     width = int(width)
     if mode != "RANDOM" and not query.strip():
         raise RequestError("Empty query")
+    canonical = ""
+    links = ArticleLinks("") if browse else None
     if mode in ("SEARCH", "TITLES"):
         hits = backend.search(query, mode == "TITLES")
         blocks = [Block("title", "Search: " + clean(query))]
         for i, (title, path, snippet) in enumerate(hits, 1):
-            blocks.append(Block("heading", "%d. %s" % (i, clean(title)), 3))
+            blocks.append(Block("heading", "%d. %s%s" % (i, clean(title), links.add(path, title) if links else ""), 3))
             if snippet:
                 blocks.append(Block("paragraph", clean(snippet)))
         if not hits:
             blocks.append(Block("paragraph", "No results."))
     else:
-        title, source = backend.article(query, mode)
-        blocks = article_blocks(source)
+        article = backend.article(query, mode)
+        title, source = article[:2]
+        canonical = article[2] if len(article) > 2 else query.replace(" ", "_") or title.replace(" ", "_")
+        if links:
+            links.path = canonical
+        blocks = article_blocks(source, links.anchor if links else None)
         # Avoid displaying duplicate article title when present.
         blocks = [b for b in blocks if not (b.kind == "heading" and
                   b.level == 1 and b.text.casefold() == title.casefold())]
@@ -502,7 +587,14 @@ def process(backend, request):
                      not (b.kind in ("infohead", "infonote") and b.text.casefold() == title.casefold())]
             blocks = [b for b in lead if not b.kind.startswith("info")] + facts + blocks[boundary:]
         blocks.insert(0, Block("title", clean(title)))
+    selected = links.finalize(blocks, encoding) if links else []
     data = render(blocks, encoding, style, width)
+    if browse:
+        if any(ord(c) < 32 or ord(c) == 127 for c in canonical):
+            canonical = ""
+        metadata = "PAGE\t%s\nLINKS\t%d\n" % (canonical, len(selected))
+        metadata += "".join("%s\t%s\n" % (path, label) for path, label in selected)
+        data = metadata.encode("utf-8") + data
     if len(data) > MAX_RESPONSE:
         raise RequestError("Response too large")
     return data

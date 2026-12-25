@@ -1,4 +1,4 @@
-/* RetroWiki v0.2, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.3, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _DEFAULT_SOURCE
 #include <sys/types.h>
@@ -14,6 +14,8 @@
 #include <errno.h>
 #include <signal.h>
 #include <locale.h>
+#include <termios.h>
+#include <sys/select.h>
 
 #define MAX_REQUEST 8192
 #define MAX_RESPONSE (32UL * 1024UL * 1024UL)
@@ -36,7 +38,7 @@ static void usage(FILE *out)
           "  --ascii / --utf8   override encoding detection\n"
           "  --plain / --color  override formatting detection\n"
           "  --theme NAME       auto, dark, light, classic (WIKI_THEME)\n"
-          "  --no-pager         write directly to stdout\n"
+          "  --no-pager         write directly to stdout (no links)\n"
           "  --help             this help\n"
           "  --                 end options\n", out);
 }
@@ -146,16 +148,634 @@ static int send_all(int fd, const char *buf, size_t len)
     return 1;
 }
 
+/* The interactive protocol is optional: ordinary requests retain v0.1/0.2
+ * streaming semantics. The native pager holds only one article at a time. */
+#define MAX_LINKS 4096
+#define PAGER_LIMIT (8UL * 1024UL * 1024UL)
+#define HISTORY_LIMIT 32
+
+struct Link { char *path, *label; };
+struct Page {
+    char *data, *canonical;
+    char **lines;
+    struct Link *links;
+    size_t count, nlinks;
+};
+struct Nav {
+    const char *mode;
+    char *query, *section;
+    size_t top;
+};
+struct Client {
+    const char *host, *style;
+    int port, ascii, width, fixed_width;
+};
+
+static FILE *open_response(struct Client *c, const char *mode,
+                           const char *query, const char *section, int browse,
+                           unsigned long *remaining, int *err)
+{
+    char request[MAX_REQUEST], header[80], *end;
+    const char *s;
+    int fd;
+    FILE *in;
+    if (strlen(query) + strlen(section) + 100 >= sizeof(request) ||
+            !safe_field(query) || !safe_field(section))
+        return NULL;
+    sprintf(request, "WIKI/1\t%s\t%s\t%s%s\t%d\t", mode,
+            c->ascii ? "ASCII" : "UTF8", c->style,
+            browse ? "+LINKS" : "", c->width);
+    strcat(request, section); strcat(request, "\t");
+    strcat(request, query); strcat(request, "\n");
+    fd = connect_server(c->host, c->port);
+    if (fd < 0) return NULL;
+    if (!send_all(fd, request, strlen(request))) {
+        close(fd); return NULL;
+    }
+    in = fdopen(fd, "r");
+    if (!in) { close(fd); return NULL; }
+    if (!fgets(header, sizeof(header), in)) goto bad;
+    if (!strncmp(header, "OK ", 3)) { *err = 0; s = header + 3; }
+    else if (!strncmp(header, "ERR ", 4)) { *err = 1; s = header + 4; }
+    else goto bad;
+    errno = 0;
+    *remaining = strtoul(s, &end, 10);
+    if (errno || end == s || *end != '\n' || *remaining > MAX_RESPONSE)
+        goto bad;
+    return in;
+bad:
+    fclose(in);
+    return NULL;
+}
+
+static int stream_article(struct Client *c, const char *mode,
+                          const char *query, const char *section)
+{
+    unsigned long remaining;
+    int err;
+    char buf[4096];
+    size_t n, want;
+    FILE *in, *out;
+    in = open_response(c, mode, query, section, 0, &remaining, &err);
+    if (!in) { fputs("wiki: request failed\n", stderr); return 1; }
+    out = err ? stderr : stdout;
+    while (remaining) {
+        want = remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
+        n = fread(buf, 1, want, in);
+        if (!n) break;
+        remaining -= (unsigned long)n;
+        if (fwrite(buf, 1, n, out) != n || fflush(out) == EOF) {
+            err = errno == EPIPE ? 0 : 1;
+            fclose(in);
+            return err;
+        }
+    }
+    fclose(in);
+    if (remaining) { fputs("wiki: truncated response\n", stderr); return 1; }
+    return err;
+}
+
+static void free_page(struct Page *p)
+{
+    free(p->data); free(p->lines); free(p->links);
+    memset(p, 0, sizeof(*p));
+}
+
+static char *take_line(char **p)
+{
+    char *start, *end;
+    start = *p;
+    if (!start || !*start) return NULL;
+    end = strchr(start, '\n');
+    if (end) { *end = '\0'; *p = end + 1; }
+    else *p = start + strlen(start);
+    return start;
+}
+
+static int fetch_page(struct Client *c, struct Nav *nav, struct Page *page,
+                      char *message, size_t msgsize)
+{
+    unsigned long total;
+    FILE *in;
+    int err, count;
+    char *p, *line, *tab, *scan;
+    size_t i, nlines;
+    struct Page next;
+    memset(&next, 0, sizeof(next));
+    in = open_response(c, nav->mode, nav->query, nav->section, 1, &total, &err);
+    if (!in) {
+        strncpy(message, "Network or protocol error", msgsize - 1);
+        return 0;
+    }
+    if (err) {
+        i = total < msgsize - 1 ? (size_t)total : msgsize - 1;
+        i = fread(message, 1, i, in); message[i] = '\0';
+        fclose(in);
+        for (i = 0; message[i]; ++i)
+            if ((unsigned char)message[i] < 32) message[i] = ' ';
+        return 0;
+    }
+    if (total > PAGER_LIMIT) {
+        fclose(in);
+        strncpy(message, "Article too large for pager; use --no-pager", msgsize - 1);
+        return 0;
+    }
+    next.data = (char *)malloc((size_t)total + 1);
+    if (!next.data) { fclose(in); goto bad; }
+    i = fread(next.data, 1, (size_t)total, in);
+    fclose(in);
+    if (i != total || memchr(next.data, '\0', i)) goto bad;
+    next.data[i] = '\0';
+    p = next.data;
+    line = take_line(&p);
+    if (!line || strncmp(line, "PAGE\t", 5)) goto bad;
+    next.canonical = line + 5;
+    if (!safe_field(next.canonical)) goto bad;
+    line = take_line(&p);
+    if (!line || strncmp(line, "LINKS\t", 6) ||
+            !parse_number(line + 6, &count) || count > MAX_LINKS) goto bad;
+    next.nlinks = (size_t)count;
+    if (count) {
+        next.links = (struct Link *)calloc((size_t)count, sizeof(*next.links));
+        if (!next.links) goto bad;
+    }
+    for (i = 0; i < next.nlinks; ++i) {
+        line = take_line(&p);
+        if (!line || !(tab = strchr(line, '\t'))) goto bad;
+        *tab++ = '\0';
+        if (!*line || !safe_field(line) || !safe_field(tab)) goto bad;
+        next.links[i].path = line; next.links[i].label = tab;
+    }
+    nlines = 1;
+    for (scan = p; *scan; ++scan)
+        if (*scan == '\n') ++nlines;
+    next.lines = (char **)calloc(nlines, sizeof(*next.lines));
+    if (!next.lines) goto bad;
+    while ((line = take_line(&p)) != NULL) next.lines[next.count++] = line;
+    free_page(page);
+    *page = next;
+    message[0] = '\0';
+    return 1;
+bad:
+    free_page(&next);
+    strncpy(message, "Invalid response or out of memory (v0.3 server required)",
+            msgsize - 1);
+    return 0;
+}
+
+static char *copy_string(const char *s)
+{
+    char *p;
+    p = (char *)malloc(strlen(s) + 1);
+    if (p) strcpy(p, s);
+    return p;
+}
+
+static int nav_init(struct Nav *n, const char *mode, const char *query,
+                    const char *section)
+{
+    memset(n, 0, sizeof(*n));
+    n->mode = mode;
+    n->query = copy_string(query);
+    n->section = copy_string(section);
+    if (!n->query || !n->section) {
+        free(n->query); free(n->section); return 0;
+    }
+    return 1;
+}
+
+static void nav_free(struct Nav *n)
+{
+    free(n->query); free(n->section);
+}
+
+static void canonicalize(struct Nav *n, const struct Page *p)
+{
+    char *q;
+    if (*p->canonical && (equal(n->mode, "RANDOM") ||
+                          equal(n->mode, "GET") || equal(n->mode, "PATH"))) {
+        q = copy_string(p->canonical);
+        if (q) { free(n->query); n->query = q; n->mode = "PATH"; }
+    }
+}
+
+static struct termios saved_term;
+static int active_term, alt_screen;
+static volatile sig_atomic_t stop_pager, resize_pager;
+
+static void finish_term(void)
+{
+    if (!active_term) return;
+    tcsetattr(STDIN_FILENO, TCSANOW, &saved_term);
+    fputs("\033[0m\033[?25h", stdout);
+    if (alt_screen) fputs("\033[?1049l", stdout);
+    else fputs("\033[H\033[2J", stdout);
+    fflush(stdout);
+    active_term = 0;
+}
+
+static void pager_signal(int signum)
+{
+    if (signum == SIGWINCH) resize_pager = 1;
+    else stop_pager = 1;
+}
+
+static int start_term(const char *term)
+{
+    struct termios raw;
+    struct sigaction sa;
+    if (tcgetattr(STDIN_FILENO, &saved_term)) return 0;
+    raw = saved_term;
+    raw.c_lflag &= ~(ICANON | ECHO);
+    raw.c_iflag &= ~(IXON | ICRNL);
+    raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
+#ifdef _POSIX_VDISABLE
+#ifdef VSUSP
+    raw.c_cc[VSUSP] = _POSIX_VDISABLE;
+#endif
+#endif
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = pager_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGWINCH, &sa, NULL); sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw)) return 0;
+    active_term = 1;
+    atexit(finish_term);
+    alt_screen = term && (strstr(term, "xterm") || strstr(term, "screen") ||
+                         strstr(term, "tmux") || strstr(term, "rxvt"));
+    if (alt_screen) fputs("\033[?1049h", stdout);
+    fputs("\033[?25l", stdout);
+    return 1;
+}
+
+static int terminal_height(void)
+{
+    struct winsize ws;
+    const char *s;
+    int n;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row)
+        return ws.ws_row < 3 ? 3 : ws.ws_row > 250 ? 250 : ws.ws_row;
+    s = getenv("LINES");
+    if (s && parse_number(s, &n) && n >= 3 && n <= 250) return n;
+    return 24;
+}
+
+/* Limit status/menu text to the terminal width. UTF-8 multibyte sequences
+ * are kept intact. Article rows themselves were laid out by the server. */
+static void print_short(const char *s, int cols)
+{
+    int n, i;
+    unsigned char c;
+    while (*s && cols > 0) {
+        c = (unsigned char)*s;
+        n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+        for (i = 1; i < n && s[i] && ((unsigned char)s[i] & 0xc0) == 0x80; ++i) {}
+        if (i != n) n = 1;
+        if (c >= 32 && c != 127) fwrite(s, 1, (size_t)n, stdout);
+        /* Conservative for CJK and emoji; no wcwidth dependency. */
+        cols -= n >= 3 ? 2 : 1;
+        s += n;
+    }
+}
+
+static void status_line(int rows, int cols, const char *s)
+{
+    printf("\033[%d;1H\033[0m\033[K\033[7m", rows);
+    print_short(s, cols - 1);
+    fputs("\033[0m", stdout);
+    fflush(stdout);
+}
+
+static int raw_char(void)
+{
+    unsigned char c;
+    ssize_t n;
+    if (stop_pager || resize_pager) return -1;
+    n = read(STDIN_FILENO, &c, 1);
+    if (n != 1) return -1;
+    return c;
+}
+
+static int escape_char(void)
+{
+    fd_set f;
+    struct timeval tv;
+    FD_ZERO(&f); FD_SET(STDIN_FILENO, &f);
+    tv.tv_sec = 0; tv.tv_usec = 150000;
+    if (select(STDIN_FILENO + 1, &f, NULL, NULL, &tv) <= 0) return -1;
+    return raw_char();
+}
+
+#define KEY_UP 256
+#define KEY_DOWN 257
+#define KEY_PGUP 258
+#define KEY_PGDN 259
+#define KEY_HOME 260
+#define KEY_END 261
+#define KEY_BACK 262
+
+static int read_key(void)
+{
+    int c, b;
+    c = raw_char();
+    if (c != 27) return c;
+    b = escape_char();
+    if (b != '[' && b != 'O') return 27;
+    b = escape_char();
+    switch (b) {
+    case 'A': return KEY_UP; case 'B': return KEY_DOWN;
+    case 'D': return KEY_BACK; case 'H': return KEY_HOME; case 'F': return KEY_END;
+    case '5': escape_char(); return KEY_PGUP;
+    case '6': escape_char(); return KEY_PGDN;
+    case '1': case '7': escape_char(); return KEY_HOME;
+    case '4': case '8': escape_char(); return KEY_END;
+    default: return 27;
+    }
+}
+
+static int prompt(int rows, int cols, const char *label, char *buf,
+                  size_t capacity, int initial)
+{
+    size_t used;
+    int key;
+    used = 0;
+    if (initial >= 32 && initial < 127 && capacity > 1) buf[used++] = (char)initial;
+    buf[used] = '\0';
+    for (;;) {
+        printf("\033[%d;1H\033[0m\033[K", rows);
+        fputs(label, stdout);
+        /* Show the end of long prompts rather than wrapping the status row. */
+        print_short(buf + (used > (size_t)(cols / 2) ? used - (size_t)(cols / 2) : 0),
+                    cols - (int)strlen(label) - 1);
+        fflush(stdout);
+        key = raw_char();
+        if (key == '\r' || key == '\n') return used != 0;
+        if (key == 27 || key < 0) return 0;
+        if (key == 127 || key == 8) {
+            if (used) {
+                --used;
+                while (used && ((unsigned char)buf[used] & 0xc0) == 0x80) --used;
+                buf[used] = '\0';
+            }
+        } else if (key >= 32 && key != 127 && used + 1 < capacity) {
+            buf[used++] = (char)key; buf[used] = '\0';
+        }
+    }
+}
+
+/* Search through the visible text, not the ANSI styling. */
+static int matches(const char *line, const char *needle)
+{
+    const char *s, *p, *q;
+    for (s = line; *s;) {
+        if (*s == '\033' && s[1] == '[') {
+            s += 2; while (*s && *s != 'm') ++s;
+            if (*s) ++s;
+            continue;
+        }
+        p = s; q = needle;
+        while (*p && *q) {
+            if (*p == '\033' && p[1] == '[') {
+                p += 2; while (*p && *p != 'm') ++p;
+                if (*p) ++p;
+                continue;
+            }
+            if (tolower((unsigned char)*p) != tolower((unsigned char)*q)) break;
+            ++p; ++q;
+        }
+        if (!*q) return 1;
+        ++s;
+    }
+    return 0;
+}
+
+static int find_text(struct Page *p, size_t *top, const char *needle, int backwards)
+{
+    size_t i, n;
+    if (!*needle || !p->count) return 0;
+    n = *top;
+    for (i = 0; i < p->count; ++i) {
+        n = backwards ? (n ? n - 1 : p->count - 1) : (n + 1) % p->count;
+        if (matches(p->lines[n], needle)) { *top = n; return 1; }
+    }
+    return 0;
+}
+
+static size_t max_top(size_t count, int rows)
+{
+    return count > (size_t)(rows - 1) ? count - (size_t)(rows - 1) : 0;
+}
+
+static const char *menu_color(const char *style)
+{
+    if (equal(style, "ANSI-CLASSIC")) return "\033[0;37;44m";
+    if (equal(style, "ANSI-LIGHT")) return "\033[0;30;47m";
+    if (equal(style, "ANSI-DARK")) return "\033[0;37;40m";
+    return "\033[0m";
+}
+
+static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top,
+                      int rows, int cols, const char *message, const char *style)
+{
+    char status[256], prefix[40];
+    size_t i, index, count, top;
+    int r;
+    top = menu ? menu_top : nav->top;
+    count = menu ? p->nlinks : p->count;
+    fputs(menu_color(style), stdout);
+    fputs("\033[H\033[2J", stdout);
+    for (r = 1; r < rows; ++r) {
+        index = top + (size_t)(r - 1);
+        if (index >= count) break;
+        printf("\033[%d;1H", r);
+        if (menu) {
+            fputs(menu_color(style), stdout);
+            sprintf(prefix, "[L%lu] ", (unsigned long)index + 1);
+            fputs(prefix, stdout);
+            print_short(p->links[index].label, cols - (int)strlen(prefix));
+        } else {
+            /* The server has already wrapped to the negotiated width. */
+            fputs(p->lines[index], stdout);
+        }
+        fputs("\033[0m", stdout);
+    }
+    if (*message) {
+        status_line(rows, cols, message);
+        return;
+    }
+    i = top + (size_t)(rows - 1);
+    if (i > count) i = count;
+    if (cols < 45) {
+        if (menu) sprintf(status, "L %lu/%lu # l q", (unsigned long)i, (unsigned long)count);
+        else sprintf(status, "%lu/%lu L%lu # B q", (unsigned long)i,
+                     (unsigned long)count, (unsigned long)p->nlinks);
+    } else if (menu) {
+        sprintf(status, "Links %lu/%lu | number+Enter open | l return | q quit",
+                (unsigned long)i, (unsigned long)count);
+    } else {
+        sprintf(status, "%lu/%lu | %lu links | Space/b /find l/# B q",
+                (unsigned long)i, (unsigned long)count, (unsigned long)p->nlinks);
+    }
+    status_line(rows, cols, status);
+}
+
+static void show_help(int rows, int cols, const char *style)
+{
+    static const char *items[] = {
+        "RetroWiki keys", "Space/f: next page", "b: previous page",
+        "j/k: down/up", "g/G: start/end", "/: find text", "n/N: next/prev match",
+        "l: list links", "Number+Enter: follow", "B/Left: article back",
+        "o: open article", "s: search Wikipedia", "q: quit"
+    };
+    size_t i, offset, n;
+    int k, row;
+    offset = 0; n = sizeof(items) / sizeof(items[0]);
+    while (!stop_pager && !resize_pager) {
+        fputs(menu_color(style), stdout);
+        fputs("\033[H\033[2J", stdout);
+        for (row = 1, i = offset; row < rows && i < n; ++row, ++i) {
+            printf("\033[%d;1H", row);
+            print_short(items[i], cols);
+        }
+        status_line(rows, cols, "Space/b more | any key return");
+        k = read_key();
+        if (k == ' ' && i < n) offset = i;
+        else if (k == 'b' && offset) offset = offset > (size_t)(rows - 1) ?
+                offset - (size_t)(rows - 1) : 0;
+        else break;
+    }
+}
+
+static int browse_article(struct Client *client, const char *mode,
+                          const char *query, const char *section, const char *term)
+{
+    struct Page page;
+    struct Nav nav, next, history[HISTORY_LIMIT];
+    size_t menu_top, *top, count, jump, limit;
+    int depth, menu, rows, cols, key, num, newwidth, oldwidth;
+    char message[256], input[MAX_REQUEST], needle[512];
+    memset(&page, 0, sizeof(page));
+    memset(history, 0, sizeof(history));
+    memset(message, 0, sizeof(message));
+    if (!nav_init(&nav, mode, query, section)) return 1;
+    if (!fetch_page(client, &nav, &page, message, sizeof(message))) {
+        fprintf(stderr, "wiki: %s\n", message);
+        nav_free(&nav); return 1;
+    }
+    canonicalize(&nav, &page);
+    if (!start_term(term)) {
+        free_page(&page); nav_free(&nav);
+        return stream_article(client, mode, query, section);
+    }
+    menu = depth = 0; menu_top = 0; needle[0] = '\0';
+    while (!stop_pager) {
+        if (resize_pager) {
+            resize_pager = 0;
+            newwidth = terminal_width();
+            if (client->fixed_width > 0 && client->fixed_width < newwidth)
+                newwidth = client->fixed_width;
+            if (newwidth != client->width) {
+                oldwidth = client->width;
+                client->width = newwidth;
+                if (fetch_page(client, &nav, &page, message, sizeof(message))) {
+                    if (newwidth) nav.top = nav.top * (size_t)oldwidth / (size_t)newwidth;
+                    canonicalize(&nav, &page);
+                } else client->width = oldwidth;
+            }
+        }
+        rows = terminal_height(); cols = terminal_width();
+        top = menu ? &menu_top : &nav.top;
+        count = menu ? page.nlinks : page.count;
+        limit = max_top(count, rows);
+        if (*top > limit) *top = limit;
+        draw_page(&page, &nav, menu, menu_top, rows, cols, message, client->style);
+        message[0] = '\0';
+        key = read_key();
+        if (key < 0) {
+            if (!resize_pager) break;
+            continue;
+        }
+        if (key == 'q' || key == 'Q') break;
+        if (key == 'l' || key == 27) {
+            menu = !menu; menu_top = 0; continue;
+        }
+        if (key == 'B' || key == KEY_BACK || key == 127 || key == 8) {
+            if (menu) { menu = 0; continue; }
+            if (!depth) { strcpy(message, "No previous article"); continue; }
+            if (fetch_page(client, &history[depth - 1], &page, message, sizeof(message))) {
+                nav_free(&nav); nav = history[--depth]; canonicalize(&nav, &page);
+            }
+            continue;
+        }
+        if (key == ' ' || key == 'f' || key == KEY_PGDN) {
+            jump = (size_t)(rows > 3 ? rows - 2 : 1);
+            *top = *top + jump > limit ? limit : *top + jump; continue;
+        }
+        if (key == 'b' || key == KEY_PGUP) {
+            jump = (size_t)(rows > 3 ? rows - 2 : 1);
+            *top = *top > jump ? *top - jump : 0; continue;
+        }
+        if (key == 'j' || key == KEY_DOWN || key == '\n' || key == '\r') {
+            if (*top < limit) ++*top;
+            continue;
+        }
+        if (key == 'k' || key == KEY_UP) { if (*top) --*top; continue; }
+        if (key == 'g' || key == KEY_HOME) { *top = 0; continue; }
+        if (key == 'G' || key == KEY_END) { *top = limit; continue; }
+        if (key == '/' || key == 'n' || key == 'N') {
+            if (menu) { strcpy(message, "Return to article to find text"); continue; }
+            if (key == '/') {
+                if (!prompt(rows, cols, "/", input, sizeof(needle), 0)) continue;
+                strcpy(needle, input);
+            }
+            if (key == '/' && (stop_pager || resize_pager)) continue;
+            if (!find_text(&page, &nav.top, needle, key == 'N')) strcpy(message, "Not found");
+            continue;
+        }
+        if ((key >= '0' && key <= '9') || key == 'o' || key == 's') {
+            if (key == 'o' || key == 's') {
+                if (!prompt(rows, cols, key == 'o' ? "Open: " : "Search: ",
+                            input, sizeof(input) - 100, 0)) continue;
+                if (!nav_init(&next, key == 'o' ? "GET" : "SEARCH", input, "")) break;
+            } else {
+                if (!prompt(rows, cols, "Link: ", input, 12, key)) continue;
+                if (!parse_number(input, &num) || num < 1 || (size_t)num > page.nlinks) {
+                    strcpy(message, "No such link"); continue;
+                }
+                if (!nav_init(&next, "PATH", page.links[num - 1].path, "")) break;
+            }
+            if (fetch_page(client, &next, &page, message, sizeof(message))) {
+                if (depth == HISTORY_LIMIT) {
+                    nav_free(&history[0]);
+                    memmove(history, history + 1, (HISTORY_LIMIT - 1) * sizeof(*history));
+                    --depth;
+                }
+                history[depth++] = nav;
+                nav = next;
+                canonicalize(&nav, &page);
+                menu = 0; menu_top = 0;
+            } else nav_free(&next);
+            continue;
+        }
+        if (key == '?' || key == 'h') show_help(rows, cols, client->style);
+    }
+    finish_term();
+    nav_free(&nav);
+    while (depth) nav_free(&history[--depth]);
+    free_page(&page);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    const char *host, *s, *mode, *section, *pager, *term, *theme, *style;
-    char query[MAX_REQUEST], request[MAX_REQUEST], header[80], buf[4096];
-    int port, width, ascii, color, no_pager, tty, i, options, fd, err, paging;
-    int status, use_pager, write_error;
-    size_t used, len, n, want;
-    unsigned long remaining;
-    char *end;
-    FILE *in, *out;
+    const char *host, *s, *mode, *section, *term, *theme, *style;
+    char query[MAX_REQUEST];
+    int port, width, ascii, color, no_pager, tty, i, options, capable;
+    int fixed_width;
+    size_t used, len;
+    struct Client client;
 
     host = getenv("WIKI_HOST");
     if (!host || !*host) host = "localhost";
@@ -170,14 +790,16 @@ int main(int argc, char **argv)
     term = getenv("TERM");
     ascii = !utf8_locale();
     /* Unknown/legacy terminals get plain text automatically. */
-    color = tty && term && (strstr(term, "xterm") || strstr(term, "ansi") ||
+    capable = term && (strstr(term, "xterm") || strstr(term, "ansi") ||
             strstr(term, "linux") || strstr(term, "screen") ||
             strstr(term, "tmux") || strstr(term, "rxvt") ||
             strstr(term, "vt100") || strstr(term, "vt220") ||
             strstr(term, "alacritty") || strstr(term, "kitty"));
+    color = tty && capable;
     if (getenv("NO_COLOR")) color = 0;
     width = tty ? terminal_width() : 0;
     no_pager = 0;
+    fixed_width = -1;
     mode = "GET";
     section = "";
     used = 0;
@@ -212,6 +834,7 @@ int main(int argc, char **argv)
             } else if (equal(s, "-w") || equal(s, "--width")) {
                 if (++i == argc || !parse_number(argv[i], &width) ||
                     width > 512 || (width && width < 10)) goto bad_args;
+                fixed_width = width;
             } else if (equal(s, "-e") || equal(s, "--section")) {
                 if (++i == argc) goto bad_args;
                 mode = "SECTION";
@@ -229,75 +852,22 @@ int main(int argc, char **argv)
         (used && equal(mode, "RANDOM")) ||
         (equal(mode, "SECTION") && !*section) ||
         !safe_field(query) || !safe_field(section) ||
-        strlen(query) + strlen(section) + 80 >= sizeof(request))
+        strlen(query) + strlen(section) + 100 >= MAX_REQUEST)
         goto bad_args;
     style = theme_style(theme);
     if (!style) {
         fputs("wiki: unknown theme; use auto, dark, light or classic\n", stderr);
         return 2;
     }
-    sprintf(request, "WIKI/1\t%s\t%s\t%s\t%d\t",
-            mode, ascii ? "ASCII" : "UTF8", color ? style : "PLAIN", width);
-    strcat(request, section);
-    strcat(request, "\t");
-    strcat(request, query);
-    strcat(request, "\n");
     signal(SIGPIPE, SIG_IGN);
-    fd = connect_server(host, port);
-    if (fd < 0) return 1;
-    if (!send_all(fd, request, strlen(request))) {
-        perror("wiki: send"); close(fd); return 1;
+    client.host = host; client.port = port; client.ascii = ascii;
+    client.style = color ? style : "PLAIN"; client.width = width;
+    client.fixed_width = fixed_width;
+    if (tty && isatty(STDIN_FILENO) && capable && !no_pager) {
+        if (width == 0 || width > terminal_width()) client.width = terminal_width();
+        return browse_article(&client, mode, query, section, term);
     }
-    in = fdopen(fd, "r");
-    if (!in) { close(fd); perror("wiki: fdopen"); return 1; }
-    if (!fgets(header, sizeof(header), in)) goto protocol_error;
-    if (!strncmp(header, "OK ", 3)) { err = 0; s = header + 3; }
-    else if (!strncmp(header, "ERR ", 4)) { err = 1; s = header + 4; }
-    else goto protocol_error;
-    errno = 0;
-    remaining = strtoul(s, &end, 10);
-    if (errno || end == s || *end != '\n' || remaining > MAX_RESPONSE)
-        goto protocol_error;
-
-    pager = getenv("WIKI_PAGER");
-    if (!pager) pager = getenv("PAGER");
-    if (!pager) pager = color ?
-        "if command -v less >/dev/null 2>&1; then exec less -R; else exec more; fi" :
-        "if command -v less >/dev/null 2>&1; then exec less; else exec more; fi";
-    if (color && equal(pager, "less")) pager = "less -R";
-    use_pager = tty && !err && !no_pager && *pager;
-    out = err ? stderr : stdout;
-    paging = 0;
-    if (use_pager) {
-        out = popen(pager, "w");
-        if (out) paging = 1;
-        else out = stdout;
-    }
-    write_error = 0;
-    while (remaining) {
-        want = remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
-        n = fread(buf, 1, want, in);
-        if (!n) break;
-        remaining -= (unsigned long)n;
-        if (fwrite(buf, 1, n, out) != n || fflush(out) == EOF) {
-            write_error = 1;
-            break;
-        }
-    }
-    fclose(in);
-    status = paging ? pclose(out) : 0;
-    /* Early pager exit or a downstream grep/head closing the pipe is normal. */
-    if (write_error) return (paging || errno == EPIPE) ? 0 : 1;
-    if (remaining) {
-        fputs("wiki: truncated response\n", stderr);
-        return 1;
-    }
-    return err || status != 0 ? 1 : 0;
-
-protocol_error:
-    fclose(in);
-    fputs("wiki: invalid server response\n", stderr);
-    return 1;
+    return stream_article(&client, mode, query, section);
 bad_args:
     usage(stderr);
     return 2;

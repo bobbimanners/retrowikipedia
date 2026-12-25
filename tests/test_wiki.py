@@ -5,6 +5,9 @@ import fcntl
 import struct
 import termios
 import errno
+import select
+import time
+import signal
 import socket
 import subprocess
 import threading
@@ -22,8 +25,8 @@ ARTICLE = """<!doctype html><html><head><title>Test</title></head>
 <tr><th>Communities</th><td><ul><li><a>East York</a></li><li><a>Etobicoke</a></li><li><a>North York</a></li></ul></td></tr>
 <tr><th>Government</th><td>A single-tier municipality with a long description that will wrap on an ordinary terminal.</td></tr>
 </table>
-<p>Toronto is a city — café, 2°C. <b>City Hall</b>
-is downtown.<sup class="reference">[1]</sup><br>Next line.</p>
+<p>Toronto is a city — café, 2°C. <b><a href="./City_Hall">City Hall</a></b>
+is downtown.<sup class="reference">[1]</sup><br>Next line. <a href="./City_Hall">Hall again</a>. <a href="https://example.org/">External</a>.</p>
 <h2>History<span class="mw-editsection">[edit]</span></h2>
 <p>Early history.</p><h3>Settlement</h3><p>More history.</p>
 <h2>Geography</h2><p>Lake Ontario.</p>
@@ -36,9 +39,11 @@ is downtown.<sup class="reference">[1]</sup><br>Next line.</p>
 
 class Fixture:
     def article(self, query, mode):
+        if query == "City_Hall":
+            return "City Hall", "<h1>City Hall</h1><p>Municipal building. <a href='./Toronto'>Toronto</a>.</p>", "City_Hall"
         if query.lower() != "toronto" and mode != "RANDOM":
             raise server.RequestError("Article not found")
-        return "Toronto", ARTICLE
+        return "Toronto", ARTICLE, "Toronto"
 
     def search(self, query, titles):
         return [("Toronto", "Toronto", "" if titles else "City in Canada")]
@@ -74,6 +79,8 @@ class Integration(unittest.TestCase):
         self.assertNotIn(b"IGNORE ME", p.stdout)
         self.assertNotIn(b"[edit]", p.stdout)
         self.assertNotIn(b"\x1b", p.stdout)
+        self.assertNotIn(b"[L1]", p.stdout)
+        self.assertNotIn(b"LINKS\t", p.stdout)
         self.assertEqual(p.stdout.count(b"Toronto\n"), 1)
         self.assertIn(b"  * Nested", p.stdout)
 
@@ -150,6 +157,61 @@ class Integration(unittest.TestCase):
         self.assertIn(b"\x1b[0;1;33;44m", data)
         plain = re.sub(rb"\x1b\[[0-9;]*m", b"", data).decode()
         self.assertTrue(all(server.columns(x) == 40 for x in plain.splitlines()))
+
+    def test_link_protocol(self):
+        result = server.process(Fixture(), b"WIKI/1\tGET\tASCII\tPLAIN+LINKS\t40\t\tToronto\n")
+        self.assertTrue(result.startswith(b"PAGE\tToronto\nLINKS\t1\nCity_Hall\tCity Hall\n"))
+        self.assertEqual(result.count(b"[L1]"), 2)
+        self.assertIn(b"External.", result)
+        search = server.process(Fixture(), b"WIKI/1\tSEARCH\tASCII\tPLAIN+LINKS\t40\t\tcity\n")
+        self.assertIn(b"Toronto\tToronto\n", search)
+        self.assertIn(b"[L1]", search)
+
+    def test_native_pager_follow_back_search(self):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 60, 0, 0))
+        before = termios.tcgetattr(slave)
+        env = dict(self.env, TERM="xterm", WIKI_THEME="classic")
+        env.pop("NO_COLOR", None)
+        child = subprocess.Popen(["./wiki", "Toronto"], env=env, stdin=slave,
+                                 stdout=slave, stderr=slave)
+        def read_until(marker):
+            data = bytearray()
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                ready, _, _ = select.select([master], [], [], 0.1)
+                if ready:
+                    data.extend(os.read(master, 65536))
+                    if marker in data:
+                        return bytes(data)
+            self.fail("Timed out waiting for %r; screen %r" % (marker, data[-1200:]))
+        try:
+            first = read_until(b"1 links")
+            self.assertIn(b"[L1]", first)
+            self.assertIn(b"Toronto", first)
+            os.write(master, b"l")
+            data = read_until(b"Links 1/1")
+            self.assertIn(b"City Hall", data)
+            os.write(master, b"1\r")
+            data = read_until(b"Municipal building")
+            self.assertIn(b"City Hall", data)
+            os.write(master, b"B")
+            read_until(b"Toronto is a city")
+            os.write(master, b"/Government\r")
+            read_until(b"Government")
+            # A live resize requests freshly wrapped article text.
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 40, 0, 0))
+            os.kill(child.pid, signal.SIGWINCH)
+            read_until(b"\x1b[H\x1b[2J")
+            os.write(master, b"q")
+            self.assertEqual(child.wait(timeout=5), 0)
+            self.assertEqual(termios.tcgetattr(slave), before)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            os.close(slave)
+            os.close(master)
 
     def test_summary(self):
         p = self.wiki("-S", "Toronto")
