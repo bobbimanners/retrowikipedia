@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.8: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.9: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import posixpath
@@ -957,11 +957,103 @@ def render_image(data, encoding, style, width):
     return ("Image (b: return)\n\n" + "\n".join(lines) + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
 
 
+A2_ROWS = 20
+A2_QUERY_MAX = 255
+A2_MODES = ("GET", "PATH", "SEARCH", "TITLES", "RANDOM")
+
+
+def render_dhgr(data):
+    """Full-screen 560x192 monochrome DHGR, main then auxiliary HGR bank.
+
+    Seven consecutive dots occupy bits 0..6 of each memory byte; aux
+    precedes main within every pair. Screen holes are initialized to zero.
+    Correct for the narrow DHGR dot aspect ratio on a 4:3 CRT.
+    """
+    im = decode_image(data)
+    from PIL import Image
+    # Fit in square-pixel physical coordinates, then expand narrow dots.
+    im.thumbnail((256, 192))
+    w = max(1, round(im.width * 560 / 256))
+    im = im.resize((w, im.height), getattr(Image, "Resampling", Image).LANCZOS).convert("L")
+    canvas = Image.new("L", (560, 192), 0)
+    canvas.paste(im, ((560 - w) // 2, (192 - im.height) // 2))
+    mono = canvas.convert("1", dither=getattr(Image, "Dither", Image).FLOYDSTEINBERG)
+    main, aux = bytearray(8192), bytearray(8192)
+    dots = mono.load()
+    for y in range(192):
+        row = ((y & 7) << 10) + ((y & 56) << 4) + (y >> 6) * 40
+        for g in range(80):
+            value = sum((1 << b) for b in range(7) if dots[g * 7 + b, y])
+            (main if g & 1 else aux)[row + g // 2] = value
+    return bytes(main + aux)
+
+
+def a2_article(backend, mode, query, width):
+    request = ("WIKI/1\t%s\tASCII\tPLAIN+LINKS+NAV\t%d\t\t%s\n" %
+               (mode, width, query)).encode("utf-8")
+    # Reuse the exact same article/link renderer as the Unix client.
+    payload = process(backend, request).decode("utf-8").split("\n")
+    canonical = payload[0].split("\t", 1)[1]
+    n = int(payload[1].split("\t", 1)[1])
+    links = [line.split("\t", 1)[0] for line in payload[2:2 + n]]
+    nsections = int(payload[2 + n].split("\t", 1)[1])
+    body = payload[3 + n + nsections:]
+    if body and body[-1] == "":
+        body.pop()
+    if mode in ("GET", "PATH", "RANDOM") and canonical:
+        mode, query = "PATH", canonical
+    return mode, query, links, body
+
+
+def a2_page(backend, operation, width, section, query):
+    if width not in (40, 80):
+        raise RequestError("Apple II width must be 40 or 80")
+    fields = section.split(":")
+    if (len(fields) != (3 if operation == "A2FOLLOW" else 2)
+            or fields[0] not in A2_MODES or not all(x.isdecimal() and len(x) <= 5 for x in fields[1:])):
+        raise RequestError("Expected MODE:page[:link]")
+    mode, page = fields[0], int(fields[1])
+    if len(query.encode("utf-8")) > A2_QUERY_MAX:
+        raise RequestError("Apple II article path too long")
+    mode, query, links, body = a2_article(backend, mode, query, width)
+    if operation == "A2FOLLOW":
+        link = int(fields[2])
+        if not 1 <= link <= len(links):
+            raise RequestError("No such link")
+        target = links[link - 1]
+        if target.startswith("@image:"):
+            return b"A2I\n" + render_dhgr(backend.image(target[7:]))
+        if target.startswith("@line:"):
+            page = int(target[6:]) // A2_ROWS
+        elif target.startswith("@anchor:"):
+            raise RequestError("Reference target not available")
+        else:
+            mode, query, links, body = a2_article(backend, "PATH", target, width)
+            page = 0
+    if len(query.encode("utf-8")) > A2_QUERY_MAX or any(ord(c) < 32 for c in query):
+        raise RequestError("Apple II article path too long or invalid")
+    pages = max(1, (len(body) + A2_ROWS - 1) // A2_ROWS)
+    if pages > 65535 or page >= pages:
+        raise RequestError("No such page")
+    page_lines = body[page * A2_ROWS:(page + 1) * A2_ROWS]
+    # ASCII body; canonical path retained in UTF-8 for exact lookups.
+    return ("A2P %s %d %d\n%s\n" % (mode, page, pages, query)).encode("utf-8") + (
+        "\n".join(page_lines + [""] * (A2_ROWS - len(page_lines))) + "\n").encode("ascii")
+
+
 def process(backend, request):
     fields = request.decode("utf-8").rstrip("\r\n").split("\t")
     if len(fields) != 7 or fields[0] != "WIKI/1":
         raise RequestError("Expected WIKI/1 request (7 tab-separated fields)")
     _, mode, encoding, style, width, section, query = fields
+    if mode in ("A2PAGE", "A2FOLLOW"):
+        if encoding != "ASCII" or style != "PLAIN" or width not in ("40", "80"):
+            raise RequestError("Apple II requests require ASCII PLAIN 40/80")
+        return a2_page(backend, mode, int(width), section, query)
+    if mode == "DHGR":
+        if encoding != "ASCII" or style != "PLAIN" or width != "0" or section or not query:
+            raise RequestError("DHGR requires ASCII PLAIN 0 and an image path")
+        return render_dhgr(backend.image(query))
     if mode == "BITMAP":
         if encoding not in ("ASCII", "UTF8") or style not in ("BMP4", "BMP8"):
             raise RequestError("BITMAP requires BMP4 or BMP8")
