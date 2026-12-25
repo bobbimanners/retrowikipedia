@@ -1,4 +1,6 @@
 import os
+import tempfile
+from pathlib import Path
 import re
 import pty
 import fcntl
@@ -70,6 +72,26 @@ class Fixture:
 
 
 class LibzimCompatibility(unittest.TestCase):
+    def test_random_old_and_new(self):
+        backend = server.ZimBackend.__new__(server.ZimBackend)
+        backend.lock = threading.Lock()
+        article = SimpleNamespace(title="Toronto", path="Toronto", is_redirect=False,
+                                  get_item=lambda: SimpleNamespace(
+                                      mimetype="text/html", size=11, content=b"<p>Test</p>"))
+        image = SimpleNamespace(is_redirect=False, get_item=lambda: SimpleNamespace(
+            mimetype="image/png", size=100))
+        redirect = SimpleNamespace(is_redirect=True)
+        entries = [image, redirect, article]
+        backend.archive = SimpleNamespace(
+            all_entry_count=len(entries), _get_entry_by_id=entries.__getitem__)
+        with patch.object(server.random, "randrange", side_effect=[0, 1, 2]):
+            self.assertEqual(backend.article("", "RANDOM"), ("Toronto", "<p>Test</p>", "Toronto"))
+        backend.archive = SimpleNamespace(get_random_entry=lambda: article)
+        self.assertEqual(backend.article("", "RANDOM"), ("Toronto", "<p>Test</p>", "Toronto"))
+        backend.archive = SimpleNamespace(all_entry_count=0, _get_entry_by_id=entries.__getitem__)
+        with self.assertRaises(server.RequestError):
+            backend.article("", "RANDOM")
+
     def test_old_and_new_fulltext_results(self):
         class Query:
             def set_query(self, query):
@@ -323,6 +345,80 @@ class Integration(unittest.TestCase):
         self.assertNotIn(b"[L", plain)
         self.assertNotIn(b"SECTIONS", plain)
         self.assertNotIn(b"Image:", plain)
+
+    def test_bitmap_format(self):
+        from PIL import Image
+        from io import BytesIO
+        original = Image.new("RGB", (7, 5))
+        for y in range(5):
+            for x in range(7):
+                original.putpixel((x, y), ((x % 4) * 80, (y % 3) * 80, 100))
+        buf = BytesIO()
+        original.save(buf, format="PNG")
+        for depth in (4, 8):
+            bmp = server.render_bitmap(buf.getvalue(), 7, 5, depth)
+            self.assertEqual(bmp[:2], b"BM")
+            self.assertEqual(struct.unpack_from("<I", bmp, 2)[0], len(bmp))
+            self.assertEqual(struct.unpack_from("<H", bmp, 28)[0], depth)
+            self.assertEqual(struct.unpack_from("<I", bmp, 30)[0], 0)
+            with Image.open(BytesIO(bmp)) as image:
+                self.assertEqual(image.size, (7, 5))
+                self.assertEqual(image.convert("RGB").tobytes(), original.tobytes())
+            request = f"WIKI/1\tBITMAP\tASCII\tBMP{depth}\t11\t9\tI/test.png\n"
+            with socket.create_connection(self.srv.server_address) as sock:
+                sock.sendall(request.encode())
+                with sock.makefile("rb") as f:
+                    header = f.readline()
+                    self.assertTrue(header.startswith(b"OK "))
+                    binary = f.read(int(header.split()[1]))
+            with Image.open(BytesIO(binary)) as image:
+                self.assertEqual(image.size, (11, 6))
+        for size in ("0\t240", "1025\t240", "320\t769"):
+            with self.assertRaises(server.RequestError):
+                server.process(Fixture(), f"WIKI/1\tBITMAP\tASCII\tBMP8\t{size}\tI/test.png\n".encode())
+
+    def test_external_viewer(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder:
+            viewer = Path(folder) / "test viewer"
+            viewer.write_text('#!/bin/sh\ncp "$1" "$CAPTURE"\nprintf "%s" "$1" > "$PATH_CAPTURE"\n')
+            viewer.chmod(0o700)
+            capture = Path(folder) / "capture.bmp"
+            path_capture = Path(folder) / "path"
+            env = dict(self.env, TERM="xterm", CAPTURE=str(capture), PATH_CAPTURE=str(path_capture),
+                       WIKI_VIEWER=str(viewer), WIKI_IMAGE_SIZE="17x12", WIKI_IMAGE_DEPTH="4")
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 60, 0, 0))
+            child = subprocess.Popen(["./wiki", "Navigation"], env=env,
+                                     stdin=slave, stdout=slave, stderr=slave)
+            def read_until(marker):
+                data = bytearray()
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    if select.select([master], [], [], 0.1)[0]:
+                        data.extend(os.read(master, 65536))
+                        if marker in data:
+                            return bytes(data)
+                self.fail("Timeout waiting for %r: %r" % (marker, data[-1000:]))
+            try:
+                read_until(b"2 links")
+                os.write(master, b"2\r")
+                data = read_until(b"Image viewer closed")
+                self.assertIn(b"Some", data)
+                with Image.open(capture) as image:
+                    self.assertEqual(image.width, 17)
+                    self.assertIn(image.height, (8, 9))
+                    self.assertEqual(image.convert("RGB").getpixel((0, 0)), (255, 0, 0))
+                self.assertEqual(struct.unpack_from("<H", capture.read_bytes(), 28)[0], 4)
+                self.assertFalse(Path(path_capture.read_text()).exists())
+                os.write(master, b"q")
+                self.assertEqual(child.wait(timeout=5), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                os.close(master)
+                os.close(slave)
 
     def test_native_pager_sections_notes_images(self):
         master, slave = pty.openpty()

@@ -1,7 +1,8 @@
-/* RetroWiki v0.7, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.8, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _XOPEN_SOURCE 600
 #define _DEFAULT_SOURCE
+#define _BSD_SOURCE
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -18,6 +19,8 @@
 #include <wchar.h>
 #include <termios.h>
 #include <sys/select.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 
 #define MAX_REQUEST 8192
 #define MAX_RESPONSE (32UL * 1024UL * 1024UL)
@@ -42,6 +45,9 @@ static void usage(FILE *out)
           "  --theme NAME       auto, dark, light, classic (WIKI_THEME)\n"
           , out);
     fputs("  --mouse / --no-mouse  override mouse tracking detection\n"
+          "  --viewer PROGRAM    external image viewer (WIKI_VIEWER)\n"
+          "  --image-size WxH    max bitmap dimensions (default 320x240)\n"
+          "  --image-depth N     BMP depth: 4 or 8 (default 8)\n"
           "  --no-pager         write directly to stdout (no links)\n"
           "  --help             this help\n"
           "  --                 end options\n", out);
@@ -174,6 +180,8 @@ struct Nav {
 struct Client {
     const char *host, *style;
     int port, ascii, width, fixed_width, mouse;
+    const char *viewer;
+    int image_width, image_height, image_depth;
 };
 
 static FILE *open_response(struct Client *c, const char *mode,
@@ -835,6 +843,91 @@ static int link_at_column(struct Page *page, const char *line, int x)
     return result;
 }
 
+/* Download a tightly bounded, binary bitmap into a private directory.
+ * The viewer is an executable name, never a shell command. Wait for it
+ * to finish before removing its input file and redrawing the article. */
+static int external_image(struct Client *c, const char *path, char *message, size_t cap)
+{
+    struct Client image = *c;
+    char dir[] = "/tmp/retrowiki-XXXXXX", filename[80], height[16], buf[4096];
+    unsigned long remaining;
+    FILE *in, *out;
+    size_t n, want;
+    int err, ok, status, nullfd;
+    pid_t pid, waited;
+    image.width = c->image_width;
+    image.style = c->image_depth == 4 ? "BMP4" : "BMP8";
+    sprintf(height, "%d", c->image_height);
+    in = open_response(&image, "BITMAP", path, height, 0, &remaining, &err);
+    if (!in) {
+        snprintf(message, cap, "Bitmap request failed"); return 0;
+    }
+    if (err) {
+        n = remaining < cap - 1 ? (size_t)remaining : cap - 1;
+        n = fread(message, 1, n, in);
+        message[n] = '\0';
+        for (want = 0; want < n; ++want)
+            if ((unsigned char)message[want] < 32) message[want] = ' ';
+        fclose(in); return 0;
+    }
+    if (remaining < 54 || remaining > 1024UL * 768UL + 2048UL || !mkdtemp(dir)) {
+        fclose(in); snprintf(message, cap, "Invalid bitmap or cannot create temporary directory");
+        return 0;
+    }
+    sprintf(filename, "%s/image.bmp", dir);
+    out = fopen(filename, "wb");
+    ok = out != NULL;
+    if (out) {
+        want = remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
+        n = fread(buf, 1, want, in);
+        if (n < 2 || buf[0] != 'B' || buf[1] != 'M' ||
+                fwrite(buf, 1, n, out) != n) ok = 0;
+        remaining -= (unsigned long)n;
+        while (ok && remaining) {
+            want = remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
+            n = fread(buf, 1, want, in);
+            if (!n || fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+            remaining -= (unsigned long)n;
+        }
+        if (fclose(out) || remaining) ok = 0;
+    }
+    fclose(in);
+    if (ok) {
+        pid = fork();
+        if (pid == 0) {
+            nullfd = open("/dev/null", O_RDONLY);
+            if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
+            execlp(c->viewer, c->viewer, filename, (char *)NULL);
+            _exit(127);
+        }
+        if (pid < 0) ok = 0;
+        else {
+            do {
+                waited = waitpid(pid, &status, 0);
+                if (waited < 0 && errno == EINTR && stop_pager) kill(pid, SIGTERM);
+            } while (waited < 0 && errno == EINTR);
+            ok = waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        snprintf(message, cap, "%s", ok ? "Image viewer closed" : "Image viewer failed");
+    } else snprintf(message, cap, "Could not save bitmap");
+    unlink(filename); rmdir(dir);
+    return ok;
+}
+
+static int image_size(const char *s, int *width, int *height)
+{
+    char *end;
+    long w, h;
+    errno = 0;
+    w = strtol(s, &end, 10);
+    if (errno || end == s || (*end != 'x' && *end != 'X') || w < 1 || w > 1024) return 0;
+    s = end + 1;
+    h = strtol(s, &end, 10);
+    if (errno || end == s || *end || h < 1 || h > 768) return 0;
+    *width = (int)w; *height = (int)h;
+    return 1;
+}
+
 static int browse_article(struct Client *client, const char *mode,
                           const char *query, const char *section, const char *term)
 {
@@ -989,6 +1082,12 @@ static int browse_article(struct Client *client, const char *mode,
                     next.top = (size_t)target; next.width = nav->width;
                     local_jump = 1;
                 } else if (!strncmp(link, "@image:", 7)) {
+                    if (client->viewer && *client->viewer) {
+                        status_line(rows, cols, "Opening external image viewer...");
+                        external_image(client, link + 7, message, sizeof(message));
+                        menu = 0;
+                        continue;
+                    }
                     if (!nav_init(&next, "IMAGE", link + 7, "")) break;
                 } else if (!strncmp(link, "@anchor:", 8)) {
                     strcpy(message, "Reference target not available"); continue;
@@ -1035,6 +1134,13 @@ int main(int argc, char **argv)
         fputs("wiki: invalid WIKI_PORT\n", stderr);
         return 2;
     }
+    client.viewer = getenv("WIKI_VIEWER");
+    client.image_width = 320; client.image_height = 240; client.image_depth = 8;
+    s = getenv("WIKI_IMAGE_SIZE");
+    if (s && !image_size(s, &client.image_width, &client.image_height)) goto bad_args;
+    s = getenv("WIKI_IMAGE_DEPTH");
+    if (s && (!parse_number(s, &client.image_depth) ||
+              (client.image_depth != 4 && client.image_depth != 8))) goto bad_args;
     theme = getenv("WIKI_THEME");
     tty = isatty(STDOUT_FILENO);
     term = getenv("TERM");
@@ -1081,6 +1187,16 @@ int main(int argc, char **argv)
             else if (equal(s, "--theme")) {
                 if (++i == argc) goto bad_args;
                 theme = argv[i];
+            }
+            else if (equal(s, "--viewer")) {
+                if (++i == argc) goto bad_args;
+                client.viewer = argv[i];
+            } else if (equal(s, "--image-size")) {
+                if (++i == argc || !image_size(argv[i], &client.image_width, &client.image_height))
+                    goto bad_args;
+            } else if (equal(s, "--image-depth")) {
+                if (++i == argc || !parse_number(argv[i], &client.image_depth) ||
+                    (client.image_depth != 4 && client.image_depth != 8)) goto bad_args;
             }
             else if (equal(s, "--mouse")) mouse = 1;
             else if (equal(s, "--no-mouse")) mouse = 0;

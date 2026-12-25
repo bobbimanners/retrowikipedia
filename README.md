@@ -1,4 +1,4 @@
-# RetroWiki 0.7
+# RetroWiki 0.8
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -255,6 +255,38 @@ streaming clients and v0.3–0.6 interactive clients work with the v0.7
 server. Non-interactive output does not include the new navigation
 metadata or image thumbnails.
 
+### External image viewer (v0.8)
+
+For an X11 workstation, including a 486 with an old copy of xv:
+
+    wiki --viewer xv Toronto
+    wiki --viewer xv --image-size 320x240 --image-depth 4 Toronto
+
+Or configure defaults in the shell:
+
+    export WIKI_VIEWER=xv
+    export WIKI_IMAGE_SIZE=320x240
+    export WIKI_IMAGE_DEPTH=8
+
+Selecting an image link now requests an uncompressed, indexed Windows
+BMP directly from the server instead of a terminal preview. Actual
+4-bit (16 colours) and 8-bit (256 colours) formats are supported.
+The image fits within the requested bounding box without distortion or
+upscaling. The defaults are 320x240 and 8 bits per pixel. Width may be
+1..1024 and height 1..768. Both thumbnailing and palette quantization
+are server-side. Approximate maximum sizes at 320x240 are 76 KiB for
+8-bit and 38 KiB for 4-bit (including BMP headers and palettes).
+
+The viewer is a program name or executable path, invoked directly with
+the temporary BMP as its sole argument, without a shell. To pass extra
+viewer options, use a small executable wrapper script. The client waits
+until the viewer exits, removes the temporary file, and returns to the
+same reading position. Use a foreground/non-daemonizing viewer. Unset
+WIKI_VIEWER or use --viewer "" to restore ASCII/ANSI previews. Pipe
+output is unaffected. BMP conversion requires Pillow on the server,
+but the client needs no image decoder, X libraries, or extra dependency
+other than the chosen external viewer. Real xv and 486 tests are pending.
+
 ## Wire protocol (WIKI/1)
 
 Simple byte-counted TCP framing, designed for future CP/M, ProDOS, Mode 7
@@ -289,6 +321,18 @@ The payload is text terminated by LF. ANSI responses may contain SGR
 escape sequences. The server closes the connection after the response.
 Maximum request 8192 bytes; maximum response 32 MiB. Clients can consume
 payload incrementally without allocating a complete article.
+
+### Optional binary image operation (v0.8)
+
+    WIKI/1<TAB>BITMAP<TAB>ASCII<TAB>BMP8<TAB>320<TAB>240<TAB>image-path<LF>
+
+BMP4 and BMP8 select uncompressed indexed Windows BMP. WIDTH and SECTION
+are the maximum image width and height in pixels for this operation.
+An OK response carries exactly the advertised number of **binary** BMP
+bytes (including header and palette), not text and not a trailing LF.
+No +LINKS or +NAV is used for BITMAP. Errors are ordinary framed text.
+Older clients can ignore this operation. The server still offers IMAGE
+for terminal rendering.
 
 ### Optional interactive extension
 
@@ -342,6 +386,8 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
+Version 0.8 adds indexed BMP streaming and optional external image viewers,
+plus random article fallback for older libzim bindings.
 Version 0.7 adds a section menu, citation jumps, inline prose emphasis, and on-demand image previews.
 Version 0.6 adds optional mouse tracking in the client, using the existing
 link directory and article rendering protocol; the 0.5 server is unchanged.

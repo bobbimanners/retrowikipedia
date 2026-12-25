@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.7: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.8: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import posixpath
+import random
 from urllib.parse import urlsplit, unquote
 import re
 import socketserver
@@ -848,10 +849,30 @@ class ZimBackend:
                 return bytes(item.content)
         raise RequestError("Image not found in archive")
 
+    def _random_entry(self):
+        # get_random_entry was added in python-libzim 3.7. Older distro
+        # packages expose an indexed lookup instead. The caller holds lock.
+        native = getattr(self.archive, "get_random_entry", None)
+        if native is not None:
+            return native()
+        lookup = (getattr(self.archive, "get_entry_by_id", None)
+                  or getattr(self.archive, "_get_entry_by_id", None))
+        count = getattr(self.archive, "all_entry_count", 0)
+        if lookup is None or count <= 0:
+            raise RequestError("Random articles unavailable in this archive/libzim")
+        for _ in range(1000):
+            entry = lookup(random.randrange(count))
+            if entry.is_redirect:
+                continue
+            item = entry.get_item()
+            if item.mimetype.startswith("text/html") and item.size <= MAX_RESPONSE:
+                return entry
+        raise RequestError("Could not find a random article")
+
     def article(self, query, mode):
         with self.lock:
             if mode == "RANDOM":
-                entry = self.archive.get_random_entry()
+                entry = self._random_entry()
             else:
                 entry = self._lookup(query, mode == "PATH")
             seen = set()
@@ -868,7 +889,7 @@ class ZimBackend:
             return entry.title, bytes(item.content).decode("utf-8", "replace"), entry.path
 
 
-def render_image(data, encoding, style, width):
+def decode_image(data):
     from io import BytesIO
     try:
         from PIL import Image, ImageOps
@@ -884,6 +905,40 @@ def render_image(data, encoding, style, width):
             im = bg.convert("RGB")
     except (OSError, ValueError, Image.DecompressionBombError):
         raise RequestError("Image format is not supported")
+    return im
+
+
+def render_bitmap(data, width, height, depth):
+    """Uncompressed Windows BMP, with a real 4- or 8-bit palette."""
+    import struct
+    im = decode_image(data)
+    im.thumbnail((width, height))
+    colors = 1 << depth
+    im = im.quantize(colors=colors)
+    palette = (im.getpalette() or [])[:colors * 3]
+    palette += [0] * (colors * 3 - len(palette))
+    table = bytes(c for i in range(0, len(palette), 3)
+                  for c in (palette[i + 2], palette[i + 1], palette[i], 0))
+    w, h = im.size
+    stride = ((w * depth + 31) // 32) * 4
+    pixels = im.tobytes()
+    rows = []
+    for y in range(h - 1, -1, -1):
+        row = pixels[y * w:(y + 1) * w]
+        if depth == 4:
+            if w % 2:
+                row += b"\0"
+            row = bytes((row[i] << 4) | row[i + 1] for i in range(0, len(row), 2))
+        rows.append(row.ljust(stride, b"\0"))
+    offset = 54 + len(table)
+    file_header = struct.pack("<2sIHHI", b"BM", offset + stride * h, 0, 0, offset)
+    dib = struct.pack("<IiiHHIIiiII", 40, w, h, 1, depth, 0, stride * h,
+                      0, 0, colors, 0)
+    return file_header + dib + table + b"".join(rows)
+
+
+def render_image(data, encoding, style, width):
+    im = decode_image(data)
     im.thumbnail((max(1, min(width or 80, 100) - 2), 44))
     color = encoding == "UTF8" and style in THEMES
     if not color:
@@ -907,6 +962,14 @@ def process(backend, request):
     if len(fields) != 7 or fields[0] != "WIKI/1":
         raise RequestError("Expected WIKI/1 request (7 tab-separated fields)")
     _, mode, encoding, style, width, section, query = fields
+    if mode == "BITMAP":
+        if encoding not in ("ASCII", "UTF8") or style not in ("BMP4", "BMP8"):
+            raise RequestError("BITMAP requires BMP4 or BMP8")
+        if (not width.isdecimal() or not section.isdecimal()
+                or not 1 <= int(width) <= 1024 or not 1 <= int(section) <= 768
+                or not query.strip()):
+            raise RequestError("BITMAP size must be 1..1024 by 1..768 pixels")
+        return render_bitmap(backend.image(query), int(width), int(section), int(style[-1]))
     if mode not in ("GET", "PATH", "SEARCH", "TITLES", "SUMMARY", "CONTENTS", "SECTION", "RANDOM", "IMAGE"):
         raise RequestError("Unknown operation")
     navigation = style.endswith("+NAV")
