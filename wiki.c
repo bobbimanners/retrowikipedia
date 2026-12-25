@@ -1,4 +1,4 @@
-/* RetroWiki v0.6, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.7, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _XOPEN_SOURCE 600
 #define _DEFAULT_SOURCE
@@ -162,8 +162,8 @@ struct Link { char *path, *label; };
 struct Page {
     char *data, *canonical;
     char **lines;
-    struct Link *links;
-    size_t count, nlinks;
+    struct Link *links, *sections;
+    size_t count, nlinks, nsections;
 };
 struct Nav {
     const char *mode;
@@ -181,15 +181,17 @@ static FILE *open_response(struct Client *c, const char *mode,
                            unsigned long *remaining, int *err)
 {
     char request[MAX_REQUEST], header[80], *end;
-    const char *s;
+    const char *s, *format;
     int fd;
     FILE *in;
     if (strlen(query) + strlen(section) + 100 >= sizeof(request) ||
             !safe_field(query) || !safe_field(section))
         return NULL;
+    format = c->style;
+    if (equal(mode, "IMAGE") && c->ascii) format = "PLAIN";
     sprintf(request, "WIKI/1\t%s\t%s\t%s%s\t%d\t", mode,
-            c->ascii ? "ASCII" : "UTF8", c->style,
-            browse ? "+LINKS" : "", c->width);
+            c->ascii ? "ASCII" : "UTF8", format,
+            browse ? "+LINKS+NAV" : "", c->width);
     strcat(request, section); strcat(request, "\t");
     strcat(request, query); strcat(request, "\n");
     fd = connect_server(c->host, c->port);
@@ -242,7 +244,7 @@ static int stream_article(struct Client *c, const char *mode,
 
 static void free_page(struct Page *p)
 {
-    free(p->data); free(p->lines); free(p->links);
+    free(p->data); free(p->lines); free(p->links); free(p->sections);
     memset(p, 0, sizeof(*p));
 }
 
@@ -311,6 +313,22 @@ static int fetch_page(struct Client *c, struct Nav *nav, struct Page *page,
         if (!*line || !safe_field(line) || !safe_field(tab)) goto bad;
         next.links[i].path = line; next.links[i].label = tab;
     }
+    if (!strncmp(p, "SECTIONS\t", 9)) {
+        line = take_line(&p);
+        if (!parse_number(line + 9, &count) || count > MAX_LINKS) goto bad;
+        next.nsections = (size_t)count;
+        if (count) {
+            next.sections = (struct Link *)calloc((size_t)count, sizeof(*next.sections));
+            if (!next.sections) goto bad;
+        }
+        for (i = 0; i < next.nsections; ++i) {
+            line = take_line(&p);
+            if (!line || !(tab = strchr(line, '\t'))) goto bad;
+            *tab++ = '\0';
+            if (!parse_number(line, &count) || !safe_field(tab)) goto bad;
+            next.sections[i].path = line; next.sections[i].label = tab;
+        }
+    }
     nlines = 1;
     for (scan = p; *scan; ++scan)
         if (*scan == '\n') ++nlines;
@@ -329,7 +347,7 @@ static int fetch_page(struct Client *c, struct Nav *nav, struct Page *page,
     return 1;
 bad:
     free_page(&next);
-    strncpy(message, "Invalid response or out of memory (v0.3 server required)",
+    strncpy(message, "Invalid response or out of memory (v0.7 server required)",
             msgsize - 1);
     return 0;
 }
@@ -647,7 +665,7 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
     size_t i, index, count, top;
     int r;
     top = menu ? menu_top : nav->top;
-    count = menu == 2 ? (size_t)hist_count : menu ? p->nlinks : p->count;
+    count = menu == 2 ? (size_t)hist_count : menu == 3 ? p->nsections : menu ? p->nlinks : p->count;
     fputs(menu_color(style), stdout);
     fputs("\033[H\033[2J", stdout);
     for (r = 1; r < rows; ++r) {
@@ -664,6 +682,11 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
                 fputs("Search: ", stdout);
                 print_short(item->query, cols - (int)strlen(prefix) - 8);
             } else print_short(item->query, cols - (int)strlen(prefix));
+        } else if (menu == 3) {
+            fputs(menu_color(style), stdout);
+            sprintf(prefix, "%lu. ", (unsigned long)index + 1);
+            fputs(prefix, stdout);
+            print_short(p->sections[index].label, cols - (int)strlen(prefix));
         } else if (menu) {
             fputs(menu_color(style), stdout);
             sprintf(prefix, "[L%lu] ", (unsigned long)index + 1);
@@ -683,6 +706,8 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
     if (i > count) i = count;
     if (menu == 2) {
         sprintf(status, "History %d/%d | # open H return", hist_pos + 1, hist_count);
+    } else if (menu == 3) {
+        sprintf(status, "Contents %lu/%lu | # jump t return", (unsigned long)i, (unsigned long)count);
     } else if (cols < 45) {
         if (menu) sprintf(status, "L %lu/%lu # l q", (unsigned long)i, (unsigned long)count);
         else sprintf(status, "%lu/%lu L%lu b/f H q", (unsigned long)i,
@@ -691,7 +716,7 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
         sprintf(status, "Links %lu/%lu | number+Enter open | l return | q quit",
                 (unsigned long)i, (unsigned long)count);
     } else {
-        sprintf(status, "%lu/%lu | %lu links | ^F/^B /find l/# b/f H q",
+        sprintf(status, "%lu/%lu | %lu links | ^F/^B /find t l/# b/f H q",
                 (unsigned long)i, (unsigned long)count, (unsigned long)p->nlinks);
     }
     status_line(rows, cols, status);
@@ -702,7 +727,7 @@ static void show_help(int rows, int cols, const char *style)
     static const char *items[] = {
         "RetroWiki keys", "Space/^F: next page", "^B: previous page",
         "j/k: down/up", "g/G: start/end", "/: find text", "n/N: next/prev match",
-        "l: list links", "Number+Enter: follow", "Mouse: click link; wheel scroll", "b/Left: article back", "f/Right: article forward", "H: browsing history",
+        "t: table of contents", "l: list links", "Number+Enter: follow", "Mouse: click link; wheel scroll", "b/Left: article back", "f/Right: article forward", "H: browsing history",
         "o: open article", "s: search Wikipedia", "q: quit"
     };
     size_t i, offset, n;
@@ -816,7 +841,8 @@ static int browse_article(struct Client *client, const char *mode,
     struct Page page;
     struct Nav *nav, next, history[HISTORY_LIMIT];
     size_t menu_top, *top, count, jump, limit;
-    int hist_count, hist_pos, target, menu, rows, cols, key, num, newwidth, oldwidth;
+    int hist_count, hist_pos, target, menu, rows, cols, key, num, newwidth, oldwidth, local_jump;
+    const char *link;
     char message[256], input[MAX_REQUEST], needle[512];
     memset(&page, 0, sizeof(page));
     memset(history, 0, sizeof(history));
@@ -849,7 +875,7 @@ static int browse_article(struct Client *client, const char *mode,
         }
         rows = terminal_height(); cols = terminal_width();
         top = menu ? &menu_top : &nav->top;
-        count = menu == 2 ? (size_t)hist_count : menu ? page.nlinks : page.count;
+        count = menu == 2 ? (size_t)hist_count : menu == 3 ? page.nsections : menu ? page.nlinks : page.count;
         limit = max_top(count, rows);
         if (*top > limit) *top = limit;
         draw_page(&page, nav, menu, menu_top, rows, cols, message, client->style, history, hist_count, hist_pos);
@@ -876,6 +902,10 @@ static int browse_article(struct Client *client, const char *mode,
             if (!num) continue;
         }
         if (key == 'q' || key == 'Q') break;
+        if (key == 't') {
+            if (!page.nsections) { strcpy(message, "No sections"); continue; }
+            menu = menu == 3 ? 0 : 3; menu_top = 0; continue;
+        }
         if (key == 'H') {
             menu = menu == 2 ? 0 : 2;
             menu_top = (size_t)hist_pos;
@@ -924,13 +954,14 @@ static int browse_article(struct Client *client, const char *mode,
             continue;
         }
         if ((key >= '0' && key <= '9') || key == 'o' || key == 's' || key == KEY_CLICK) {
+            local_jump = 0;
             if (key == 'o' || key == 's') {
                 if (!prompt(rows, cols, key == 'o' ? "Open: " : "Search: ",
                             input, sizeof(input) - 100, 0)) continue;
                 if (!nav_init(&next, key == 'o' ? "GET" : "SEARCH", input, "")) break;
             } else {
                 if (key != KEY_CLICK) {
-                    if (!prompt(rows, cols, menu == 2 ? "History: " : "Link: ", input, 12, key)) continue;
+                    if (!prompt(rows, cols, menu == 2 ? "History: " : menu == 3 ? "Section: " : "Link: ", input, 12, key)) continue;
                     if (!parse_number(input, &num)) num = 0;
                 }
                 if (menu == 2) {
@@ -945,12 +976,25 @@ static int browse_article(struct Client *client, const char *mode,
                     }
                     continue;
                 }
-                if (num < 1 || (size_t)num > page.nlinks) {
-                    strcpy(message, "No such link"); continue;
+                if (num < 1 || (size_t)num > (menu == 3 ? page.nsections : page.nlinks)) {
+                    strcpy(message, "No such link or section"); continue;
                 }
-                if (!nav_init(&next, "PATH", page.links[num - 1].path, "")) break;
+                link = menu == 3 ? page.sections[num - 1].path : page.links[num - 1].path;
+                if (menu == 3 || !strncmp(link, "@line:", 6)) {
+                    if (!parse_number(link + (menu == 3 ? 0 : 6), &target) ||
+                            (size_t)target >= page.count) {
+                        strcpy(message, "Invalid jump target"); continue;
+                    }
+                    if (!nav_init(&next, nav->mode, nav->query, nav->section)) break;
+                    next.top = (size_t)target; next.width = nav->width;
+                    local_jump = 1;
+                } else if (!strncmp(link, "@image:", 7)) {
+                    if (!nav_init(&next, "IMAGE", link + 7, "")) break;
+                } else if (!strncmp(link, "@anchor:", 8)) {
+                    strcpy(message, "Reference target not available"); continue;
+                } else if (!nav_init(&next, "PATH", link, "")) break;
             }
-            if (fetch_page(client, &next, &page, message, sizeof(message))) {
+            if (local_jump || fetch_page(client, &next, &page, message, sizeof(message))) {
                 /* New successful navigation replaces the forward branch. */
                 while (hist_count > hist_pos + 1) nav_free(&history[--hist_count]);
                 if (hist_count == HISTORY_LIMIT) {

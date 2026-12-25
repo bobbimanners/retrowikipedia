@@ -1,4 +1,4 @@
-# RetroWiki 0.6
+# RetroWiki 0.7
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -8,7 +8,7 @@ second index.
 
 ## Server (modern Linux)
 
-Python 3.11+ recommended, with official libzim bindings and lxml.
+Python 3.11+ recommended, with official libzim bindings, lxml and Pillow (image decoding).
 The Python packages normally have Linux binary wheels. On Debian/Ubuntu:
 
     sudo apt install python3 python3-venv
@@ -231,6 +231,30 @@ Plain mode and redirected stdout ignore the theme unless --color is
 explicitly selected. The theme table lives in server.py (THEMES); no
 terminal palette is changed, and each output line ends with an SGR reset.
 
+### Sections, citations and images (v0.7)
+
+- Press **t** in the native pager for the article's section list, then
+  select a numbered section (or click it). Press t or Escape to return.
+- Numbered links following citation markers jump to the corresponding
+  reference when its HTML anchor is present. Back (b) and forward (f)
+  also remember local jumps, including the previous reading position.
+- Bold and italic inline prose use ANSI SGR, including across wrapped
+  lines. ASCII and plain text remain usable; tables retain their existing
+  cell formatting.
+- Image links in figure captions and infobox image rows open a separate
+  pageable image view. The server reads the referenced bitmap directly
+  from the ZIM and uses Pillow to thumbnail it. UTF-8 colour clients
+  receive truecolour half-block characters; ASCII or plain clients see
+  a luminance-based character approximation. Press b to return.
+  SVGs and other formats unsupported by Pillow show an error; external
+  images are never fetched. No SIXEL support is required.
+
+Upgrade both server and interactive client. Run pip install -r
+requirements.txt again on the server to install Pillow. Existing
+streaming clients and v0.3–0.6 interactive clients work with the v0.7
+server. Non-interactive output does not include the new navigation
+metadata or image thumbnails.
+
 ## Wire protocol (WIKI/1)
 
 Simple byte-counted TCP framing, designed for future CP/M, ProDOS, Mode 7
@@ -241,7 +265,7 @@ No field may contain tabs or newlines.
 
     WIKI/1<TAB>MODE<TAB>ENCODING<TAB>STYLE<TAB>WIDTH<TAB>SECTION<TAB>QUERY<LF>
 
-- MODE: GET, PATH, SEARCH, TITLES, SUMMARY, CONTENTS, SECTION, RANDOM.
+- MODE: GET, PATH, SEARCH, TITLES, SUMMARY, CONTENTS, SECTION, RANDOM, IMAGE.
 - ENCODING: ASCII or UTF8.
 - STYLE: PLAIN, ANSI (auto), ANSI-DARK, ANSI-LIGHT or ANSI-CLASSIC.
   The three new styles require the v0.2 server. Existing v0.1 clients remain
@@ -285,13 +309,28 @@ path. Only links in the displayed article or search result are included,
 up to 4096. Legacy requests without +LINKS still return only text.
 The pager is a client implementation; no server-side session is required.
 
+v0.7 clients append +NAV after +LINKS (e.g. ANSI-CLASSIC+LINKS+NAV).
+After the link directory and before the article, the server sends:
+
+    SECTIONS<TAB>number of sections<LF>
+    zero-based rendered line number<TAB>section title<LF>
+    ... exactly that many section rows ...
+
+With +NAV, link paths beginning @line: are same-page zero-based line
+jumps, @image: are archive paths for IMAGE requests, and @anchor: are
+unresolved local targets (do not send a PATH request). All other links
+are ordinary archive paths. IMAGE returns ordinary rendered text, with
+the same optional metadata frame but no links or sections. Both local
+jump targets and sections are relative to the rendered page at the
+requested width. Re-request when width changes.
+
 ## Tests
 
     make test
 
 Tests use synthetic HTML and a fixture archive adapter, exercising the
 actual TCP server and compiled C client. They do not require libzim or a
-Wikipedia download (but lxml is required).
+Wikipedia download (but lxml and Pillow are required).
 
 For an actual ZIM on the server:
 
@@ -303,13 +342,14 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
+Version 0.7 adds a section menu, citation jumps, inline prose emphasis, and on-demand image previews.
 Version 0.6 adds optional mouse tracking in the client, using the existing
 link directory and article rendering protocol; the 0.5 server is unchanged.
 Version 0.5 adds adaptive column-based table rendering and separates page
 movement (Ctrl-B/Ctrl-F) from history (b/f). Version 0.4 added two-way
 navigation history and compatibility with both python-libzim search APIs.
 One archive per server; no authentication, server session management,
-image conversion, or multi-archive selection yet.
+or multi-archive selection yet.
 The renderer is intentionally server-side. New client display profiles
 and paginated fetch commands can be added without adding libzim or HTML
 parsing to those clients.

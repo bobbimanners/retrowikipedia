@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.5: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.7: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import posixpath
@@ -31,6 +31,7 @@ class Block:
     table_id: int = 0
     layout: tuple = ()  # (column, colspan, is_header) per original cell
     table_header: bool = False
+    anchor: str = ""
 
 
 def clean(text):
@@ -40,7 +41,16 @@ def clean(text):
                     .split())
 
 
+STYLE_MARKS = "\ue010\ue011\ue012\ue013"
+STYLE_RE = re.compile("([" + STYLE_MARKS + "])")
+
+def visible(text):
+    return STYLE_RE.sub("", text)
+
 def ascii_text(text):
+    if any(c in text for c in STYLE_MARKS):
+        return "".join(c if c in STYLE_MARKS else ascii_text(c)
+                       for c in STYLE_RE.split(text))
     text = text.translate(str.maketrans({
         "—": "--", "–": "-", "−": "-", "‘": "'", "’": "'", "“": '"',
         "”": '"', "…": "...", "×": "x", "÷": "/", "°": " deg",
@@ -54,7 +64,7 @@ def ascii_text(text):
 
 
 def columns(s):
-    return sum(0 if unicodedata.combining(c) else
+    return sum(0 if c in STYLE_MARKS or unicodedata.combining(c) else
                2 if unicodedata.east_asian_width(c) in ("F", "W") else 1
                for c in s)
 
@@ -131,11 +141,20 @@ def inline(el, skip=(), linker=None):
         parts.append(child.tail or "")
         previous = child
     text = "".join(parts)
-    return text + linker(el, text) if linker and el.tag == "a" else text
+    if linker and el.tag == "a":
+        text += linker(el, visible(text))
+    if linker and linker.__self__.rich and text:
+        if el.tag in ("b", "strong"):
+            text = STYLE_MARKS[0] + text + STYLE_MARKS[1]
+        elif el.tag in ("i", "em", "cite"):
+            text = STYLE_MARKS[2] + text + STYLE_MARKS[3]
+    return text
 
 
 class ArticleLinks:
-    def __init__(self, current_path):
+    def __init__(self, current_path, navigation=False, rich=False):
+        self.navigation = navigation
+        self.rich = rich
         self.path = current_path
         self.links = []
         self.indices = {}
@@ -147,12 +166,14 @@ class ArticleLinks:
         if path not in self.indices:
             if len(self.links) >= MAX_LINKS:
                 return ""
-            self.links.append((path, clean(label)[:256] or path[:256]))
+            self.links.append((path, clean(visible(label))[:256] or path[:256]))
             self.indices[path] = len(self.links)
         return " \ue000%d\ue001" % self.indices[path]
 
     def anchor(self, el, label):
         href = el.get("href", "")
+        if self.navigation and href.startswith("#") and len(href) > 1:
+            return self.add("@anchor:" + unquote(href[1:]), label)
         if not clean(label) or not href or href.startswith("#") or classes(el) & {
                 "external", "new", "mw-redirectedfrom", "reference"}:
             return ""
@@ -171,11 +192,29 @@ class ArticleLinks:
             path = posixpath.normpath(posixpath.join(posixpath.dirname(self.path), path))
         if path.startswith("../A/") and not self.path.startswith("A/"):
             path = path[5:]
+        if self.navigation and path == self.path and url.fragment:
+            return self.add("@anchor:" + unquote(url.fragment), label)
         if (path.startswith(("../", "I/", "-/", "M/", "X/", "File:", "Special:"))
                 or path in (".", self.path)
                 or re.search(r"\.(?:png|jpe?g|svg|gif|webp|ogg|pdf|css|js)$", path, re.I)):
             return ""
         return self.add(path, label)
+
+    def image(self, el):
+        src = el.get("src", "")
+        try:
+            url = urlsplit(src)
+        except ValueError:
+            return ""
+        if not url.path or url.scheme or url.netloc or url.query:
+            return ""
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(self.path), unquote(url.path)))
+        if path.startswith("../I/"):
+            path = path[3:]
+        if path.startswith("../"):
+            return ""
+        label = clean(el.get("alt", "")) or posixpath.basename(path)
+        return "[Image: " + label[:100] + "]" + self.add("@image:" + path.lstrip("/"), label)
 
     def finalize(self, blocks, encoding):
         # Re-number by visible order after infobox reordering and section
@@ -223,11 +262,20 @@ def article_blocks(source, linker=None):
     def inl(el, skip=()):
         return inline(el, skip, linker)
 
-    def emit(kind, text="", level=0, cells=(), table_id=0, layout=(), table_header=False):
+    def emit(kind, text="", level=0, cells=(), table_id=0, layout=(), table_header=False, anchor=""):
         text = clean(text)
-        cells = tuple(clean(c) for c in cells)
+        cells = tuple(clean(visible(c)) for c in cells)
         if text or any(cells):
-            blocks.append(Block(kind, text, level, cells, table_id, layout, table_header))
+            blocks.append(Block(kind, text, level, cells, table_id, layout, table_header, anchor))
+
+    nav = linker.__self__ if linker and linker.__self__.navigation else None
+
+    def images(el, kind="caption"):
+        if nav:
+            for img in el.xpath(".//img"):
+                text = nav.image(img)
+                if text:
+                    emit(kind, text)
 
     table_number = 0
 
@@ -253,12 +301,13 @@ def article_blocks(source, linker=None):
             if info and (classes(row) & {"infobox-image", "infobox-map"} or
                          any(classes(c) & {"infobox-image", "infobox-map"}
                              for c in children)):
+                images(row, "infocaption")
                 # Keep meaningful explicit captions, never the concatenation
                 # of image alternatives, map buttons and decorative labels.
                 for cap in row.xpath('.//figcaption|.//*[contains(concat(" ",normalize-space(@class)," ")," infobox-caption ")]'):
                     emit("infocaption", inl(cap))
                 continue
-            cells = [clean(inl(c, skip=("table",))) for c in children]
+            cells = [clean(visible(inl(c, skip=("table",)))) for c in children]
             if not any(cells):
                 continue
             if info and len(cells) == 1:
@@ -290,7 +339,7 @@ def article_blocks(source, linker=None):
             return
         tag, cls = el.tag.lower(), classes(el)
         if re.fullmatch(r"h[1-6]", tag):
-            emit("heading", inl(el), int(tag[1]))
+            emit("heading", inl(el), int(tag[1]), anchor=el.get("id") or next(iter(el.xpath(".//*[@id]/@id")), ""))
         elif "hatnote" in cls or "dablink" in cls or el.get("role") == "note":
             emit("note", inl(el))
         elif tag == "p":
@@ -302,7 +351,7 @@ def article_blocks(source, linker=None):
                     continue
                 n += 1
                 prefix = ("%d. " % n) if tag == "ol" else "* "
-                emit("list", prefix + inl(child, skip=("ul", "ol")), depth)
+                emit("list", prefix + inl(child, skip=("ul", "ol")), depth, anchor=child.get("id", ""))
                 for c in child:
                     if c.tag in ("ul", "ol"):
                         walk(c, depth + 1)
@@ -311,6 +360,7 @@ def article_blocks(source, linker=None):
         elif tag in ("figcaption", "caption") or cls & {"thumbcaption", "gallerytext"}:
             emit("caption", inl(el))
         elif tag == "figure" or "thumb" in cls:
+            images(el)
             for c in el.xpath('.//figcaption|.//*[contains(concat(" ",normalize-space(@class)," ")," thumbcaption ")]'):
                 walk(c, depth)
         elif tag in ("dt", "dd"):
@@ -319,6 +369,8 @@ def article_blocks(source, linker=None):
             for line in inl(el).splitlines():
                 emit("quote", line)
         elif tag in MEDIA:
+            if nav and tag == "img":
+                emit("caption", nav.image(el))
             return
         else:
             # A generic container can mix inline and block children. Flush
@@ -573,7 +625,7 @@ def table_lines(rows, convert, available):
             yield rule, "subheading"
 
 
-def render(blocks, encoding, style, width):
+def render(blocks, encoding, style, width, navigation=None):
     theme = THEMES.get(style)
     explicit = theme is not None and style != "ANSI"
     # Cap prose on wide terminals and provide man-style margins. The width
@@ -581,6 +633,7 @@ def render(blocks, encoding, style, width):
     measure = min(width, 112) if width else 0
     margin = 4 if measure >= 70 else 2 if measure >= 40 else 0
     lines = []
+    emphasis = [0, 0]
 
     def convert(text):
         return ascii_text(text) if encoding == "ASCII" else text
@@ -604,7 +657,23 @@ def render(blocks, encoding, style, width):
                         sgr(role) + cite(plain[stop:], role))
             if explicit and width:
                 body += " " * max(0, width - columns(plain))
-            plain = sgr(role) + body + "\x1b[0m"
+            # Carry nested inline styles over word-wrapped lines, and restore
+            # them after link/citation colour changes.
+            def active():
+                return ("\x1b[1m" if emphasis[0] else "") + ("\x1b[3m" if emphasis[1] else "")
+            result = [sgr(role), active()]
+            for token in re.split(r"(\x1b\[[0-9;]*m|[" + STYLE_MARKS + "])", body):
+                if token and token in STYLE_MARKS:
+                    n = STYLE_MARKS.index(token)
+                    emphasis[n // 2] = max(0, emphasis[n // 2] + (1 if n % 2 == 0 else -1))
+                    result.extend((sgr(role), active()))
+                else:
+                    result.append(token)
+                    if token.startswith("\x1b["):
+                        result.append(active())
+            plain = "".join(result) + "\x1b[0m"
+        else:
+            plain = visible(plain)
         lines.append(plain)
 
     def text_rows(text, role="base", indent=0, continuation=None):
@@ -641,6 +710,12 @@ def render(blocks, encoding, style, width):
                 line()
         elif previous and previous.startswith("info") and not kind.startswith("info"):
             line()
+        if navigation is not None:
+            anchors, sections = navigation
+            if block.anchor:
+                anchors[block.anchor] = len(lines)
+            if kind == "heading":
+                sections.append((len(lines), "  " * max(0, block.level - 2) + visible(VISIBLE_LINK.sub("", text)).strip()))
         if kind == "table":
             if block.table_id not in rendered_tables:
                 rendered_tables.add(block.table_id)
@@ -760,6 +835,19 @@ class ZimBackend:
                     out.append((title, result.path, clean(snippet)))
             return out
 
+    def image(self, path):
+        with self.lock:
+            paths = (path, path[2:]) if path.startswith("I/") else (path, "I/" + path)
+            for candidate in paths:
+                try:
+                    item = self.archive.get_entry_by_path(candidate).get_item()
+                except KeyError:
+                    continue
+                if not item.mimetype.startswith("image/") or item.size > 16 * 1024 * 1024:
+                    raise RequestError("Unsupported or oversized image")
+                return bytes(item.content)
+        raise RequestError("Image not found in archive")
+
     def article(self, query, mode):
         with self.lock:
             if mode == "RANDOM":
@@ -780,13 +868,50 @@ class ZimBackend:
             return entry.title, bytes(item.content).decode("utf-8", "replace"), entry.path
 
 
+def render_image(data, encoding, style, width):
+    from io import BytesIO
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise RequestError("Image viewing requires Pillow on the server")
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 32000000:
+                raise RequestError("Image too large")
+            im = ImageOps.exif_transpose(source).convert("RGBA")
+            bg = Image.new("RGBA", im.size, "white")
+            bg.alpha_composite(im)
+            im = bg.convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise RequestError("Image format is not supported")
+    im.thumbnail((max(1, min(width or 80, 100) - 2), 44))
+    color = encoding == "UTF8" and style in THEMES
+    if not color:
+        im = im.resize((im.width, max(1, (im.height + 1) // 2))).convert("L")
+        shades = "@%#*+=-:. "
+        lines = ["".join(shades[im.getpixel((x, y)) * 9 // 255] for x in range(im.width))
+                 for y in range(im.height)]
+    else:
+        lines = []
+        for y in range(0, im.height, 2):
+            row = []
+            for x in range(im.width):
+                a, b = im.getpixel((x, y)), im.getpixel((x, min(y + 1, im.height - 1)))
+                row.append("\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀" % (a + b))
+            lines.append("".join(row) + "\x1b[0m")
+    return ("Image (b: return)\n\n" + "\n".join(lines) + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
+
+
 def process(backend, request):
     fields = request.decode("utf-8").rstrip("\r\n").split("\t")
     if len(fields) != 7 or fields[0] != "WIKI/1":
         raise RequestError("Expected WIKI/1 request (7 tab-separated fields)")
     _, mode, encoding, style, width, section, query = fields
-    if mode not in ("GET", "PATH", "SEARCH", "TITLES", "SUMMARY", "CONTENTS", "SECTION", "RANDOM"):
+    if mode not in ("GET", "PATH", "SEARCH", "TITLES", "SUMMARY", "CONTENTS", "SECTION", "RANDOM", "IMAGE"):
         raise RequestError("Unknown operation")
+    navigation = style.endswith("+NAV")
+    if navigation:
+        style = style[:-4]
     browse = style.endswith("+LINKS")
     if browse:
         style = style[:-6]
@@ -798,7 +923,10 @@ def process(backend, request):
     if mode != "RANDOM" and not query.strip():
         raise RequestError("Empty query")
     canonical = ""
-    links = ArticleLinks("") if browse else None
+    links = ArticleLinks("", navigation, navigation and style in THEMES) if browse else None
+    if mode == "IMAGE":
+        data = render_image(backend.image(query), encoding, style, width)
+        return (b"PAGE\t\nLINKS\t0\n" + (b"SECTIONS\t0\n" if navigation else b"") if browse else b"") + data
     if mode in ("SEARCH", "TITLES"):
         hits = backend.search(query, mode == "TITLES")
         blocks = [Block("title", "Search: " + clean(query))]
@@ -817,7 +945,7 @@ def process(backend, request):
         blocks = article_blocks(source, links.anchor if links else None)
         # Avoid displaying duplicate article title when present.
         blocks = [b for b in blocks if not (b.kind == "heading" and
-                  b.level == 1 and b.text.casefold() == title.casefold())]
+                  b.level == 1 and visible(b.text).casefold() == title.casefold())]
         if mode == "SUMMARY":
             # Lead prose only; skip infobox rows and captions.
             lead = []
@@ -833,7 +961,7 @@ def process(backend, request):
         elif mode == "SECTION":
             start = next((i for i, b in enumerate(blocks)
                           if b.kind == "heading" and
-                          b.text.casefold() == section.casefold()), None)
+                          visible(b.text).casefold() == section.casefold()), None)
             if start is None:
                 raise RequestError("Section not found. Try wiki -t " + query)
             level = blocks[start].level
@@ -845,16 +973,24 @@ def process(backend, request):
             boundary = next((i for i, b in enumerate(blocks) if b.kind == "heading"), len(blocks))
             lead = blocks[:boundary]
             facts = [b for b in lead if b.kind.startswith("info") and
-                     not (b.kind in ("infohead", "infonote") and b.text.casefold() == title.casefold())]
+                     not (b.kind in ("infohead", "infonote") and visible(b.text).casefold() == title.casefold())]
             blocks = [b for b in lead if not b.kind.startswith("info")] + facts + blocks[boundary:]
         blocks.insert(0, Block("title", clean(title)))
     selected = links.finalize(blocks, encoding) if links else []
-    data = render(blocks, encoding, style, width)
+    anchors, sections = {}, []
+    data = render(blocks, encoding, style, width, (anchors, sections) if navigation else None)
+    if navigation:
+        selected = [("@line:" + str(anchors[path[8:]]) if path.startswith("@anchor:") and path[8:] in anchors and anchors[path[8:]] <= 65535
+                     else path, label) for path, label in selected]
     if browse:
         if any(ord(c) < 32 or ord(c) == 127 for c in canonical):
             canonical = ""
         metadata = "PAGE\t%s\nLINKS\t%d\n" % (canonical, len(selected))
         metadata += "".join("%s\t%s\n" % (path, label) for path, label in selected)
+        if navigation:
+            sections = [(line, label) for line, label in sections if line <= 65535][:MAX_LINKS]
+            metadata += "SECTIONS\t%d\n" % len(sections)
+            metadata += "".join("%d\t%s\n" % (line, label[:256]) for line, label in sections)
         data = metadata.encode("utf-8") + data
     if len(data) > MAX_RESPONSE:
         raise RequestError("Response too large")

@@ -34,7 +34,7 @@ is downtown.<sup class="reference">[1]</sup><br>Next line. <a href="./City_Hall"
 <p>Early history.</p><h3>Settlement</h3><p>More history.</p>
 <h2>Geography</h2><p>Lake Ontario.</p>
 <ul><li>First<ul><li>Nested</li></ul></li><li>Second</li></ul>
-<figure><img src="test.png"><figcaption>A caption.</figcaption></figure>
+<figure><img><figcaption>A caption.</figcaption></figure>
 <table><tr><td>A</td><td>B</td></tr></table>
 <div class="navbox">IGNORE ME</div><script>BAD</script>
 </main></body></html>"""
@@ -42,6 +42,12 @@ is downtown.<sup class="reference">[1]</sup><br>Next line. <a href="./City_Hall"
 
 class Fixture:
     def article(self, query, mode):
+        if query == "Navigation":
+            return "Navigation", """<main><p>Some <b>bold</b> and <em>italic text across a wrapped line with more words</em>.
+                A claim<sup class="reference"><a href="#cite_note-1">[1]</a></sup>.</p>
+                <h2 id="History">History</h2><p>Earlier events.</p>
+                <figure><img src="../I/test.png" alt="Test image"><figcaption>A picture.</figcaption></figure>
+                <h2 id="References">References</h2><ol><li id="cite_note-1">A source.</li></ol></main>""", "Navigation"
         if query == "Ontario":
             return "Ontario", "<h1>Ontario</h1><p>Province of Canada.</p>", "Ontario"
         if query == "City_Hall":
@@ -49,6 +55,15 @@ class Fixture:
         if query.lower() != "toronto" and mode != "RANDOM":
             raise server.RequestError("Article not found")
         return "Toronto", ARTICLE, "Toronto"
+
+    def image(self, path):
+        from PIL import Image
+        from io import BytesIO
+        if path != "I/test.png":
+            raise server.RequestError("Image not found")
+        buf = BytesIO()
+        Image.new("RGB", (24, 12), (255, 0, 0)).save(buf, format="PNG")
+        return buf.getvalue()
 
     def search(self, query, titles):
         return [("Toronto", "Toronto", "" if titles else "City in Canada")]
@@ -278,6 +293,76 @@ class Integration(unittest.TestCase):
         search = server.process(Fixture(), b"WIKI/1\tSEARCH\tASCII\tPLAIN+LINKS\t40\t\tcity\n")
         self.assertIn(b"Toronto\tToronto\n", search)
         self.assertIn(b"[L1]", search)
+
+    def test_navigation_protocol(self):
+        result = server.process(Fixture(), b"WIKI/1\tGET\tASCII\tANSI+LINKS+NAV\t40\t\tNavigation\n").decode()
+        lines = result.splitlines()
+        self.assertEqual(lines[1], "LINKS\t2")
+        self.assertTrue(lines[2].startswith("@line:"))
+        self.assertTrue(lines[3].startswith("@image:I/test.png"))
+        self.assertEqual(lines[4], "SECTIONS\t2")
+        body = lines[7:]
+        citation = int(lines[2].split("\t")[0][6:])
+        self.assertIn("A source.", body[citation])
+        section = int(lines[5].split("\t")[0])
+        self.assertIn("HISTORY", body[section])
+        self.assertIn("\x1b[1mbold", result)
+        self.assertIn("\x1b[3mitalic", result)
+        self.assertIn("[L1]", result)
+        self.assertNotIn("?", re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(body)))
+        for encoding, style in (("ASCII", "PLAIN"), ("UTF8", "ANSI")):
+            request = f"WIKI/1\tIMAGE\t{encoding}\t{style}+LINKS+NAV\t40\t\tI/test.png\n"
+            image = server.process(Fixture(), request.encode())
+            self.assertTrue(image.startswith(b"PAGE\t\nLINKS\t0\nSECTIONS\t0\n"))
+            if encoding == "ASCII":
+                self.assertNotIn(b"\x1b", image)
+            else:
+                self.assertIn("▀".encode(), image)
+                self.assertIn(b"38;2;255;0;0", image)
+        plain = self.wiki("Navigation").stdout
+        self.assertNotIn(b"[L", plain)
+        self.assertNotIn(b"SECTIONS", plain)
+        self.assertNotIn(b"Image:", plain)
+
+    def test_native_pager_sections_notes_images(self):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 60, 0, 0))
+        child = subprocess.Popen(["./wiki", "Navigation"], env=dict(self.env, TERM="xterm"),
+                                 stdin=slave, stdout=slave, stderr=slave)
+        def read_until(marker):
+            data = bytearray()
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                if select.select([master], [], [], 0.1)[0]:
+                    data.extend(os.read(master, 65536))
+                    if marker in data:
+                        return bytes(data)
+            self.fail("Timeout waiting for %r: %r" % (marker, data[-1000:]))
+        try:
+            read_until(b"2 links")
+            os.write(master, b"t")
+            data = read_until(b"Contents")
+            self.assertIn(b"History", data)
+            os.write(master, b"1\r")
+            read_until(b"Earlier events.")
+            os.write(master, b"b")
+            read_until(b"Some")
+            os.write(master, b"1\r")
+            read_until(b"A source.")
+            os.write(master, b"b")
+            read_until(b"Some")
+            os.write(master, b"2\r")
+            read_until(b"Image (b: return)")
+            os.write(master, b"b")
+            read_until(b"Some")
+            os.write(master, b"q")
+            self.assertEqual(child.wait(timeout=5), 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            os.close(master)
+            os.close(slave)
 
     def test_native_pager_follow_back_search(self):
         master, slave = pty.openpty()
