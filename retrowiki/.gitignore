@@ -1,0 +1,7 @@
+/wiki
+/.venv/
+__pycache__/
+*.pyc
+*.zim
+*.zimaa
+*.zimab
