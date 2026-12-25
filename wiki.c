@@ -1,4 +1,4 @@
-/* RetroWiki v0.8, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.8.1, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _XOPEN_SOURCE 600
 #define _DEFAULT_SOURCE
@@ -843,9 +843,65 @@ static int link_at_column(struct Page *page, const char *line, int x)
     return result;
 }
 
-/* Download a tightly bounded, binary bitmap into a private directory.
- * The viewer is an executable name, never a shell command. Wait for it
- * to finish before removing its input file and redrawing the article. */
+/* A detached supervisor owns the image until the foreground viewer
+ * exits. Double fork avoids accumulating children in the pager; the
+ * close-on-exec pipe lets the pager report launch failures immediately. */
+static int launch_viewer(const char *viewer, const char *filename, const char *dir)
+{
+    int report[2], status, nullfd;
+    pid_t pid, child, waited;
+    char failure;
+    ssize_t n;
+    if (pipe(report) < 0) return 0;
+    if (fcntl(report[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(report[0]); close(report[1]); return 0;
+    }
+    pid = fork();
+    if (pid == 0) {
+        close(report[0]);
+        if (setsid() < 0) goto failed;
+        child = fork();
+        if (child < 0) goto failed;
+        if (child > 0) _exit(0);
+        /* Detached supervisor: never touch the pager's terminal. */
+        signal(SIGCHLD, SIG_DFL);
+        nullfd = open("/dev/null", O_RDWR);
+        if (nullfd < 0) goto failed;
+        if (dup2(nullfd, STDIN_FILENO) < 0 ||
+            dup2(nullfd, STDOUT_FILENO) < 0 ||
+            dup2(nullfd, STDERR_FILENO) < 0) goto failed;
+        if (nullfd > STDERR_FILENO) close(nullfd);
+        child = fork();
+        if (child < 0) goto failed;
+        if (child == 0) {
+            execlp(viewer, viewer, filename, (char *)NULL);
+            /* If exec fails, close the pipe after reporting the failure. */
+            failure = 'E';
+            (void)write(report[1], &failure, 1);
+            _exit(127);
+        }
+        close(report[1]);
+        do { waited = waitpid(child, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        unlink(filename); rmdir(dir);
+        _exit(0);
+failed:
+        failure = 'E';
+        (void)write(report[1], &failure, 1);
+        _exit(1);
+    }
+    close(report[1]);
+    if (pid < 0) { close(report[0]); return 0; }
+    do { waited = waitpid(pid, &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    do { n = read(report[0], &failure, 1); }
+    while (n < 0 && errno == EINTR);
+    close(report[0]);
+    return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && n == 0;
+}
+
+/* Download a tightly bounded binary bitmap into a private directory.
+ * Transfer ownership to the detached supervisor only after launch. */
 static int external_image(struct Client *c, const char *path, char *message, size_t cap)
 {
     struct Client image = *c;
@@ -853,8 +909,7 @@ static int external_image(struct Client *c, const char *path, char *message, siz
     unsigned long remaining;
     FILE *in, *out;
     size_t n, want;
-    int err, ok, status, nullfd;
-    pid_t pid, waited;
+    int err, ok;
     image.width = c->image_width;
     image.style = c->image_depth == 4 ? "BMP4" : "BMP8";
     sprintf(height, "%d", c->image_height);
@@ -893,25 +948,14 @@ static int external_image(struct Client *c, const char *path, char *message, siz
     }
     fclose(in);
     if (ok) {
-        pid = fork();
-        if (pid == 0) {
-            nullfd = open("/dev/null", O_RDONLY);
-            if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
-            execlp(c->viewer, c->viewer, filename, (char *)NULL);
-            _exit(127);
+        if (launch_viewer(c->viewer, filename, dir)) {
+            snprintf(message, cap, "Image viewer launched");
+            return 1;
         }
-        if (pid < 0) ok = 0;
-        else {
-            do {
-                waited = waitpid(pid, &status, 0);
-                if (waited < 0 && errno == EINTR && stop_pager) kill(pid, SIGTERM);
-            } while (waited < 0 && errno == EINTR);
-            ok = waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        }
-        snprintf(message, cap, "%s", ok ? "Image viewer closed" : "Image viewer failed");
+        snprintf(message, cap, "Image viewer failed to launch");
     } else snprintf(message, cap, "Could not save bitmap");
     unlink(filename); rmdir(dir);
-    return ok;
+    return 0;
 }
 
 static int image_size(const char *s, int *width, int *height)

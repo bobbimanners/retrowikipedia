@@ -381,11 +381,14 @@ class Integration(unittest.TestCase):
         from PIL import Image
         with tempfile.TemporaryDirectory() as folder:
             viewer = Path(folder) / "test viewer"
-            viewer.write_text('#!/bin/sh\ncp "$1" "$CAPTURE"\nprintf "%s" "$1" > "$PATH_CAPTURE"\n')
+            viewer.write_text('#!/bin/sh\ncp "$1" "$CAPTURE"\nprintf "%s" "$1" > "$PATH_CAPTURE"\n'
+                              'i=0\nwhile [ ! -e "$RELEASE" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i+1)); done\n')
             viewer.chmod(0o700)
             capture = Path(folder) / "capture.bmp"
             path_capture = Path(folder) / "path"
+            release = Path(folder) / "release"
             env = dict(self.env, TERM="xterm", CAPTURE=str(capture), PATH_CAPTURE=str(path_capture),
+                       RELEASE=str(release),
                        WIKI_VIEWER=str(viewer), WIKI_IMAGE_SIZE="17x12", WIKI_IMAGE_DEPTH="4")
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 60, 0, 0))
@@ -403,17 +406,32 @@ class Integration(unittest.TestCase):
             try:
                 read_until(b"2 links")
                 os.write(master, b"2\r")
-                data = read_until(b"Image viewer closed")
+                data = read_until(b"Image viewer launched")
                 self.assertIn(b"Some", data)
+                end = time.monotonic() + 5
+                while (not path_capture.exists() or not path_capture.stat().st_size) and time.monotonic() < end:
+                    time.sleep(0.02)
+                live_image = Path(path_capture.read_text())
+                self.assertTrue(live_image.exists())
                 with Image.open(capture) as image:
                     self.assertEqual(image.width, 17)
                     self.assertIn(image.height, (8, 9))
                     self.assertEqual(image.convert("RGB").getpixel((0, 0)), (255, 0, 0))
                 self.assertEqual(struct.unpack_from("<H", capture.read_bytes(), 28)[0], 4)
-                self.assertFalse(Path(path_capture.read_text()).exists())
+                # Pager can still navigate while the viewer holds the BMP.
+                os.write(master, b"t")
+                read_until(b"Contents")
                 os.write(master, b"q")
                 self.assertEqual(child.wait(timeout=5), 0)
+                self.assertTrue(live_image.exists())
+                release.touch()
+                end = time.monotonic() + 5
+                while live_image.parent.exists() and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertFalse(live_image.exists())
+                self.assertFalse(live_image.parent.exists())
             finally:
+                release.touch()
                 if child.poll() is None:
                     child.kill()
                     child.wait()

@@ -1,4 +1,4 @@
-# RetroWiki 0.8
+# RetroWiki 0.8.1
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -279,9 +279,12 @@ are server-side. Approximate maximum sizes at 320x240 are 76 KiB for
 
 The viewer is a program name or executable path, invoked directly with
 the temporary BMP as its sole argument, without a shell. To pass extra
-viewer options, use a small executable wrapper script. The client waits
-until the viewer exits, removes the temporary file, and returns to the
-same reading position. Use a foreground/non-daemonizing viewer. Unset
+viewer options, use a small executable wrapper script. The viewer runs
+in the background, so the client resumes immediately at the same
+reading position and multiple images can be open at once. A detached
+supervisor removes the temporary file when the viewer exits, even if
+RetroWiki itself has quit. Use a viewer that remains running while it
+displays the image (do not daemonize or background it in a wrapper). Unset
 WIKI_VIEWER or use --viewer "" to restore ASCII/ANSI previews. Pipe
 output is unaffected. BMP conversion requires Pillow on the server,
 but the client needs no image decoder, X libraries, or extra dependency
@@ -386,6 +389,7 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
+Version 0.8.1 launches external viewers asynchronously.
 Version 0.8 adds indexed BMP streaming and optional external image viewers,
 plus random article fallback for older libzim bindings.
 Version 0.7 adds a section menu, citation jumps, inline prose emphasis, and on-demand image previews.
