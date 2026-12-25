@@ -354,6 +354,104 @@ class Integration(unittest.TestCase):
             os.close(slave)
             os.close(master)
 
+    def test_native_mouse(self):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 60, 0, 0))
+        before = termios.tcgetattr(slave)
+        env = dict(self.env, TERM="xterm-256color", WIKI_THEME="classic",
+                   LC_ALL="C.UTF-8", WIKI_MOUSE="1")
+        env.pop("NO_COLOR", None)
+        child = subprocess.Popen(["./wiki", "--utf8", "Toronto"], env=env,
+                                 stdin=slave, stdout=slave, stderr=slave)
+        def until(marker):
+            data = bytearray()
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                ready, _, _ = select.select([master], [], [], 0.1)
+                if ready:
+                    data.extend(os.read(master, 65536))
+                    if marker in data:
+                        return bytes(data)
+            self.fail("Timed out waiting for %r; screen %r" % (marker, data[-1200:]))
+        def click(x, y):
+            os.write(master, ("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (x,y,x,y)).encode())
+        try:
+            first = until(b"1 links")
+            self.assertIn(b"\x1b[?1000h", first)
+            self.assertIn(b"\x1b[?1006h", first)
+            # Derive the click coordinates from the precise renderer output.
+            rendered = server.process(Fixture(), b"WIKI/1\tGET\tUTF8\tANSI-CLASSIC+LINKS\t60\t\tToronto\n")
+            lines = [re.sub(r"\x1b\[[0-9;]*m", "", l)
+                     for l in rendered.decode().splitlines()[3:]]
+            row = next(i for i, line in enumerate(lines, 1) if "City Hall [L1]" in line)
+            line = lines[row - 1]
+            label_x = server.columns(line[:line.index("City Hall")]) + 1
+            marker_x = server.columns(line[:line.index("[L1]")]) + 1
+            # A wheel report moves three rows, and release does not follow anything.
+            os.write(master, b"\x1b[<65;1;1M")
+            until(b"\x1b[7m14/")
+            os.write(master, b"\x1b[<64;1;1M")
+            until(b"\x1b[7m11/")
+            click(label_x, row)
+            until(b"Municipal building")
+            os.write(master, b"b")
+            until(b"Toronto is a city")
+            click(marker_x, row)
+            until(b"Municipal building")
+            os.write(master, b"b")
+            until(b"Toronto is a city")
+            # A click on a blank/non-link cell has no navigation effect.
+            click(1, 1)
+            os.write(master, b"H")
+            history = until(b"History 1/2")
+            self.assertIn(b">1. Toronto", history)
+            click(4, 2)  # choose forward entry from clickable history
+            until(b"Municipal building")
+            os.write(master, b"b")
+            until(b"Toronto is a city")
+            os.write(master, b"l")
+            until(b"Links 1/1")
+            click(3, 1)
+            until(b"Municipal building")
+            os.write(master, b"q")
+            exit_output = until(b"\x1b[?1000l")
+            self.assertIn(b"\x1b[?1006l", exit_output)
+            self.assertEqual(child.wait(timeout=5), 0)
+            self.assertEqual(termios.tcgetattr(slave), before)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            os.close(slave)
+            os.close(master)
+
+    def test_mouse_disabled_and_pipe(self):
+        p = self.wiki("--mouse", "Toronto")
+        self.assertEqual(p.returncode, 0)
+        self.assertNotIn(b"\x1b", p.stdout)
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 60, 0, 0))
+        env = dict(self.env, TERM="xterm", WIKI_MOUSE="1")
+        child = subprocess.Popen(["./wiki", "--no-mouse", "Toronto"], env=env,
+                                 stdin=slave, stdout=slave, stderr=slave)
+        data = bytearray()
+        try:
+            end = time.monotonic() + 5
+            while b"1 links" not in data and time.monotonic() < end:
+                if select.select([master], [], [], 0.1)[0]:
+                    data.extend(os.read(master, 65536))
+            self.assertIn(b"1 links", data)
+            self.assertNotIn(b"\x1b[?1000h", data)
+            self.assertNotIn(b"\x1b[?1006h", data)
+            os.write(master, b"q")
+            self.assertEqual(child.wait(timeout=5), 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            os.close(slave)
+            os.close(master)
+
     def test_summary(self):
         p = self.wiki("-S", "Toronto")
         self.assertIn(b"City Hall", p.stdout)

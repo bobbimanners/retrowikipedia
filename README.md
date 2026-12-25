@@ -1,4 +1,4 @@
-# RetroWiki 0.5
+# RetroWiki 0.6
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -175,6 +175,33 @@ followed. A link to a different article with a fragment opens that article
 at the top. Unresolved links display the server error without losing your
 current article.
 
+### Mouse support
+
+On xterm-compatible graphical terminals, mouse tracking is enabled
+automatically (including typical GNOME Terminal, Konsole, xterm, kitty,
+alacritty and tmux sessions). The client understands SGR mouse reports
+and older normal tracking reports; no X11 library, server change or
+external browser is required.
+
+- Left-click a numbered [L123] marker to follow the link in RetroWiki.
+- The matching link label is clickable when it occurs immediately before
+  its marker on the same line. Markers also work for links whose text
+  wraps or whose repeated display label differs.
+- Click rows in the link list or history to open them.
+- The scroll wheel moves three lines.
+- Keyboard shortcuts and Ctrl-B/Ctrl-F still work.
+
+    wiki --mouse Toronto
+    wiki --no-mouse Toronto
+
+WIKI_MOUSE=0 disables automatic detection; WIKI_MOUSE=1 enables tracking
+in the interactive pager. Command-line switches override the environment.
+Most graphical terminals allow Shift-drag to select terminal contents
+while mouse tracking is active; disable mouse mode if yours does not.
+Plain streaming and --no-pager never enable mouse reports. Tracking is
+disabled again when the pager exits. A terminal with no mouse-reporting
+support continues to work with the keyboard.
+
 ### Colour themes
 
     wiki --theme dark Toronto
@@ -276,6 +303,8 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
+Version 0.6 adds optional mouse tracking in the client, using the existing
+link directory and article rendering protocol; the 0.5 server is unchanged.
 Version 0.5 adds adaptive column-based table rendering and separates page
 movement (Ctrl-B/Ctrl-F) from history (b/f). Version 0.4 added two-way
 navigation history and compatibility with both python-libzim search APIs.

@@ -1,5 +1,6 @@
-/* RetroWiki v0.5, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.6, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
+#define _XOPEN_SOURCE 600
 #define _DEFAULT_SOURCE
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -14,6 +15,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <locale.h>
+#include <wchar.h>
 #include <termios.h>
 #include <sys/select.h>
 
@@ -38,6 +40,8 @@ static void usage(FILE *out)
           "  --ascii / --utf8   override encoding detection\n"
           "  --plain / --color  override formatting detection\n"
           "  --theme NAME       auto, dark, light, classic (WIKI_THEME)\n"
+          , out);
+    fputs("  --mouse / --no-mouse  override mouse tracking detection\n"
           "  --no-pager         write directly to stdout (no links)\n"
           "  --help             this help\n"
           "  --                 end options\n", out);
@@ -169,7 +173,7 @@ struct Nav {
 };
 struct Client {
     const char *host, *style;
-    int port, ascii, width, fixed_width;
+    int port, ascii, width, fixed_width, mouse;
 };
 
 static FILE *open_response(struct Client *c, const char *mode,
@@ -367,13 +371,16 @@ static void canonicalize(struct Nav *n, const struct Page *p)
 }
 
 static struct termios saved_term;
-static int active_term, alt_screen;
+static int active_term, alt_screen, active_mouse;
+static int mouse_x, mouse_y;
 static volatile sig_atomic_t stop_pager, resize_pager;
 
 static void finish_term(void)
 {
     if (!active_term) return;
     tcsetattr(STDIN_FILENO, TCSANOW, &saved_term);
+    if (active_mouse) fputs("\033[?1006l\033[?1000l", stdout);
+    active_mouse = 0;
     fputs("\033[0m\033[?25h", stdout);
     if (alt_screen) fputs("\033[?1049l", stdout);
     else fputs("\033[H\033[2J", stdout);
@@ -387,7 +394,7 @@ static void pager_signal(int signum)
     else stop_pager = 1;
 }
 
-static int start_term(const char *term)
+static int start_term(const char *term, int mouse)
 {
     struct termios raw;
     struct sigaction sa;
@@ -413,6 +420,8 @@ static int start_term(const char *term)
     alt_screen = term && (strstr(term, "xterm") || strstr(term, "screen") ||
                          strstr(term, "tmux") || strstr(term, "rxvt"));
     if (alt_screen) fputs("\033[?1049h", stdout);
+    active_mouse = mouse;
+    if (active_mouse) fputs("\033[?1000h\033[?1006h", stdout);
     fputs("\033[?25l", stdout);
     return 1;
 }
@@ -483,6 +492,49 @@ static int escape_char(void)
 #define KEY_END 261
 #define KEY_BACK 262
 #define KEY_FORWARD 263
+#define KEY_CLICK 264
+#define KEY_WHEEL_UP 265
+#define KEY_WHEEL_DOWN 266
+#define KEY_IGNORE 267
+
+/* SGR mouse reporting (1006) uses decimal 1-based cell coordinates.
+ * Also accept legacy X10/normal tracking reports from older xterms. */
+static int mouse_report(int sgr)
+{
+    int c, values[3], slot, digits, length, release;
+    if (!sgr) {
+        values[0] = escape_char(); values[1] = escape_char();
+        values[2] = escape_char();
+        if (values[0] < 32 || values[1] < 33 || values[2] < 33)
+            return KEY_IGNORE;
+        values[0] -= 32; values[1] -= 32; values[2] -= 32;
+        release = (values[0] & 3) == 3;
+    } else {
+        slot = digits = length = 0;
+        values[0] = values[1] = values[2] = 0;
+        for (;;) {
+            c = escape_char();
+            if (c < 0 || ++length > 40) return KEY_IGNORE;
+            if (c >= '0' && c <= '9') {
+                if (++digits > 5) return KEY_IGNORE;
+                values[slot] = values[slot] * 10 + c - '0';
+            } else if (c == ';' && slot < 2 && digits) {
+                ++slot; digits = 0;
+            } else if ((c == 'M' || c == 'm') && slot == 2 && digits) {
+                release = c == 'm';
+                break;
+            } else return KEY_IGNORE;
+        }
+    }
+    if (!active_mouse || release || values[1] < 1 || values[2] < 1)
+        return KEY_IGNORE;
+    mouse_x = values[1]; mouse_y = values[2];
+    if (values[0] == 64) return KEY_WHEEL_UP;
+    if (values[0] == 65) return KEY_WHEEL_DOWN;
+    /* Only a bare left-button press; never follow on release or drag. */
+    if (values[0] == 0) return KEY_CLICK;
+    return KEY_IGNORE;
+}
 
 static int read_key(void)
 {
@@ -491,7 +543,10 @@ static int read_key(void)
     if (c != 27) return c;
     b = escape_char();
     if (b != '[' && b != 'O') return 27;
+    c = b;
     b = escape_char();
+    if (c == '[' && b == '<') return mouse_report(1);
+    if (c == '[' && b == 'M') return mouse_report(0);
     switch (b) {
     case 'A': return KEY_UP; case 'B': return KEY_DOWN;
     case 'D': return KEY_BACK; case 'C': return KEY_FORWARD; case 'H': return KEY_HOME; case 'F': return KEY_END;
@@ -518,7 +573,7 @@ static int prompt(int rows, int cols, const char *label, char *buf,
         print_short(buf + (used > (size_t)(cols / 2) ? used - (size_t)(cols / 2) : 0),
                     cols - (int)strlen(label) - 1);
         fflush(stdout);
-        key = raw_char();
+        key = read_key();
         if (key == '\r' || key == '\n') return used != 0;
         if (key == 27 || key < 0) return 0;
         if (key == 127 || key == 8) {
@@ -527,7 +582,7 @@ static int prompt(int rows, int cols, const char *label, char *buf,
                 while (used && ((unsigned char)buf[used] & 0xc0) == 0x80) --used;
                 buf[used] = '\0';
             }
-        } else if (key >= 32 && key != 127 && used + 1 < capacity) {
+        } else if (key >= 32 && key < 256 && key != 127 && used + 1 < capacity) {
             buf[used++] = (char)key; buf[used] = '\0';
         }
     }
@@ -647,7 +702,7 @@ static void show_help(int rows, int cols, const char *style)
     static const char *items[] = {
         "RetroWiki keys", "Space/^F: next page", "^B: previous page",
         "j/k: down/up", "g/G: start/end", "/: find text", "n/N: next/prev match",
-        "l: list links", "Number+Enter: follow", "b/Left: article back", "f/Right: article forward", "H: browsing history",
+        "l: list links", "Number+Enter: follow", "Mouse: click link; wheel scroll", "b/Left: article back", "f/Right: article forward", "H: browsing history",
         "o: open article", "s: search Wikipedia", "q: quit"
     };
     size_t i, offset, n;
@@ -669,6 +724,92 @@ static void show_help(int rows, int cols, const char *style)
     }
 }
 
+/* Count real terminal cells rather than UTF-8 bytes, and skip ANSI before
+ * hit testing. wcwidth is provided by libc, not an X or curses library. */
+static int text_columns(const char *s, size_t length)
+{
+    size_t i, n, j;
+    unsigned long cp;
+    unsigned char lead;
+    int w, total;
+    total = 0;
+    for (i = 0; i < length; i += n) {
+        lead = (unsigned char)s[i];
+        n = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+        if (i + n > length) n = 1;
+        cp = n == 4 ? lead & 7 : n == 3 ? lead & 15 : n == 2 ? lead & 31 : lead;
+        for (j = 1; j < n; ++j) {
+            if (((unsigned char)s[i + j] & 0xc0) != 0x80) break;
+            cp = (cp << 6) | ((unsigned char)s[i + j] & 0x3f);
+        }
+        if (j != n) { n = 1; cp = lead; }
+        w = wcwidth((wchar_t)cp);
+        if (w < 0) {
+            /* --utf8 in a C locale: approximate the common wide and
+             * combining ranges, while ASCII continues to be exact. */
+            if ((cp >= 0x300 && cp <= 0x36f) ||
+                (cp >= 0xfe00 && cp <= 0xfe0f)) w = 0;
+            else if ((cp >= 0x1100 && cp <= 0x115f) ||
+                     (cp >= 0x2e80 && cp <= 0xa4cf) ||
+                     (cp >= 0xac00 && cp <= 0xd7a3) ||
+                     (cp >= 0xf900 && cp <= 0xfaff) ||
+                     (cp >= 0xff01 && cp <= 0xff60) ||
+                     (cp >= 0x1f300 && cp <= 0x1faff) ||
+                     (cp >= 0x20000 && cp <= 0x3fffd)) w = 2;
+            else w = 1;
+        }
+        total += w;
+    }
+    return total;
+}
+
+static int link_at_column(struct Page *page, const char *line, int x)
+{
+    char *plain, *out, *marker, *end, *start;
+    const char *s, *label;
+    size_t label_len;
+    long id;
+    int result, left, right;
+    plain = (char *)malloc(strlen(line) + 1);
+    if (!plain) return 0;
+    out = plain;
+    for (s = line; *s;) {
+        if (*s == '\033' && s[1] == '[') {
+            s += 2;
+            while (*s && *s != 'm') ++s;
+            if (*s) ++s;
+        } else *out++ = *s++;
+    }
+    *out = '\0';
+    result = 0;
+    marker = plain;
+    while ((marker = strstr(marker, "[L")) != NULL) {
+        if (!isdigit((unsigned char)marker[2])) { marker += 2; continue; }
+        errno = 0;
+        id = strtol(marker + 2, &end, 10);
+        if (errno || *end != ']' || id < 1 || (unsigned long)id > page->nlinks) {
+            marker += 2; continue;
+        }
+        start = marker;
+        /* If the actual visible label is immediately before this marker,
+         * make the text clickable too. Repeated links with a different
+         * label or a line break still have an exact marker hit target. */
+        label = page->links[id - 1].label;
+        label_len = strlen(label);
+        while (start > plain && start[-1] == ' ') --start;
+        if (!label_len || (size_t)(start - plain) < label_len ||
+                memcmp(start - label_len, label, label_len))
+            start = marker;
+        else start -= label_len;
+        left = text_columns(plain, (size_t)(start - plain)) + 1;
+        right = text_columns(plain, (size_t)(end + 1 - plain));
+        if (x >= left && x <= right) { result = (int)id; break; }
+        marker = end + 1;
+    }
+    free(plain);
+    return result;
+}
+
 static int browse_article(struct Client *client, const char *mode,
                           const char *query, const char *section, const char *term)
 {
@@ -687,7 +828,7 @@ static int browse_article(struct Client *client, const char *mode,
         nav_free(nav); return 1;
     }
     canonicalize(nav, &page);
-    if (!start_term(term)) {
+    if (!start_term(term, client->mouse)) {
         free_page(&page); nav_free(nav);
         return stream_article(client, mode, query, section);
     }
@@ -713,10 +854,26 @@ static int browse_article(struct Client *client, const char *mode,
         if (*top > limit) *top = limit;
         draw_page(&page, nav, menu, menu_top, rows, cols, message, client->style, history, hist_count, hist_pos);
         message[0] = '\0';
-        key = read_key();
+        do { key = read_key(); } while (key == KEY_IGNORE && !stop_pager && !resize_pager);
         if (key < 0) {
             if (!resize_pager) break;
             continue;
+        }
+        if (key == KEY_IGNORE) continue;
+        if (key == KEY_WHEEL_UP || key == KEY_WHEEL_DOWN) {
+            if (key == KEY_WHEEL_UP) *top = *top > 3 ? *top - 3 : 0;
+            else *top = *top + 3 > limit ? limit : *top + 3;
+            continue;
+        }
+        if (key == KEY_CLICK) {
+            size_t index;
+            if (mouse_y < 1 || mouse_y >= rows || mouse_x < 1 || mouse_x > cols)
+                continue;
+            index = *top + (size_t)(mouse_y - 1);
+            if (index >= count) continue;
+            if (menu) num = (int)index + 1;
+            else num = link_at_column(&page, page.lines[index], mouse_x);
+            if (!num) continue;
         }
         if (key == 'q' || key == 'Q') break;
         if (key == 'H') {
@@ -766,15 +923,18 @@ static int browse_article(struct Client *client, const char *mode,
             if (!find_text(&page, &nav->top, needle, key == 'N')) strcpy(message, "Not found");
             continue;
         }
-        if ((key >= '0' && key <= '9') || key == 'o' || key == 's') {
+        if ((key >= '0' && key <= '9') || key == 'o' || key == 's' || key == KEY_CLICK) {
             if (key == 'o' || key == 's') {
                 if (!prompt(rows, cols, key == 'o' ? "Open: " : "Search: ",
                             input, sizeof(input) - 100, 0)) continue;
                 if (!nav_init(&next, key == 'o' ? "GET" : "SEARCH", input, "")) break;
             } else {
-                if (!prompt(rows, cols, menu == 2 ? "History: " : "Link: ", input, 12, key)) continue;
+                if (key != KEY_CLICK) {
+                    if (!prompt(rows, cols, menu == 2 ? "History: " : "Link: ", input, 12, key)) continue;
+                    if (!parse_number(input, &num)) num = 0;
+                }
                 if (menu == 2) {
-                    if (!parse_number(input, &num) || num < 1 || num > hist_count) {
+                    if (num < 1 || num > hist_count) {
                         strcpy(message, "No such history entry"); continue;
                     }
                     target = num - 1;
@@ -785,7 +945,7 @@ static int browse_article(struct Client *client, const char *mode,
                     }
                     continue;
                 }
-                if (!parse_number(input, &num) || num < 1 || (size_t)num > page.nlinks) {
+                if (num < 1 || (size_t)num > page.nlinks) {
                     strcpy(message, "No such link"); continue;
                 }
                 if (!nav_init(&next, "PATH", page.links[num - 1].path, "")) break;
@@ -819,7 +979,7 @@ int main(int argc, char **argv)
     const char *host, *s, *mode, *section, *term, *theme, *style;
     char query[MAX_REQUEST];
     int port, width, ascii, color, no_pager, tty, i, options, capable;
-    int fixed_width;
+    int fixed_width, mouse;
     size_t used, len;
     struct Client client;
 
@@ -840,7 +1000,15 @@ int main(int argc, char **argv)
             strstr(term, "linux") || strstr(term, "screen") ||
             strstr(term, "tmux") || strstr(term, "rxvt") ||
             strstr(term, "vt100") || strstr(term, "vt220") ||
-            strstr(term, "alacritty") || strstr(term, "kitty"));
+            strstr(term, "alacritty") || strstr(term, "kitty") ||
+            strstr(term, "wezterm") || strstr(term, "foot"));
+    mouse = term && (strstr(term, "xterm") || strstr(term, "screen") ||
+            strstr(term, "tmux") || strstr(term, "rxvt") ||
+            strstr(term, "alacritty") || strstr(term, "kitty") ||
+            strstr(term, "wezterm") || strstr(term, "foot"));
+    s = getenv("WIKI_MOUSE");
+    if (s && equal(s, "0")) mouse = 0;
+    else if (s && equal(s, "1")) mouse = 1;
     color = tty && capable;
     if (getenv("NO_COLOR")) color = 0;
     width = tty ? terminal_width() : 0;
@@ -870,6 +1038,8 @@ int main(int argc, char **argv)
                 if (++i == argc) goto bad_args;
                 theme = argv[i];
             }
+            else if (equal(s, "--mouse")) mouse = 1;
+            else if (equal(s, "--no-mouse")) mouse = 0;
             else if (equal(s, "--no-pager")) no_pager = 1;
             else if (equal(s, "-h") || equal(s, "--host")) {
                 if (++i == argc) goto bad_args;
@@ -908,7 +1078,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     client.host = host; client.port = port; client.ascii = ascii;
     client.style = color ? style : "PLAIN"; client.width = width;
-    client.fixed_width = fixed_width;
+    client.fixed_width = fixed_width; client.mouse = mouse;
     if (tty && isatty(STDIN_FILENO) && capable && !no_pager) {
         if (width == 0 || width > terminal_width()) client.width = terminal_width();
         return browse_article(&client, mode, query, section, term);
