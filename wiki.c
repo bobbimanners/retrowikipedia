@@ -1,4 +1,4 @@
-/* RetroWiki v0.3, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.4, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _DEFAULT_SOURCE
 #include <sys/types.h>
@@ -152,7 +152,7 @@ static int send_all(int fd, const char *buf, size_t len)
  * streaming semantics. The native pager holds only one article at a time. */
 #define MAX_LINKS 4096
 #define PAGER_LIMIT (8UL * 1024UL * 1024UL)
-#define HISTORY_LIMIT 32
+#define HISTORY_LIMIT 64
 
 struct Link { char *path, *label; };
 struct Page {
@@ -165,6 +165,7 @@ struct Nav {
     const char *mode;
     char *query, *section;
     size_t top;
+    int width;
 };
 struct Client {
     const char *host, *style;
@@ -314,6 +315,12 @@ static int fetch_page(struct Client *c, struct Nav *nav, struct Page *page,
     while ((line = take_line(&p)) != NULL) next.lines[next.count++] = line;
     free_page(page);
     *page = next;
+    /* Preserve the approximate reading position after reflow, including
+     * entries revisited after a terminal resize. */
+    count = c->width > 112 ? 112 : c->width;
+    if (nav->width > 0 && count > 0 && nav->width != count)
+        nav->top = nav->top * (size_t)nav->width / (size_t)count;
+    nav->width = count;
     message[0] = '\0';
     return 1;
 bad:
@@ -475,6 +482,7 @@ static int escape_char(void)
 #define KEY_HOME 260
 #define KEY_END 261
 #define KEY_BACK 262
+#define KEY_FORWARD 263
 
 static int read_key(void)
 {
@@ -486,7 +494,7 @@ static int read_key(void)
     b = escape_char();
     switch (b) {
     case 'A': return KEY_UP; case 'B': return KEY_DOWN;
-    case 'D': return KEY_BACK; case 'H': return KEY_HOME; case 'F': return KEY_END;
+    case 'D': return KEY_BACK; case 'C': return KEY_FORWARD; case 'H': return KEY_HOME; case 'F': return KEY_END;
     case '5': escape_char(); return KEY_PGUP;
     case '6': escape_char(); return KEY_PGDN;
     case '1': case '7': escape_char(); return KEY_HOME;
@@ -577,20 +585,31 @@ static const char *menu_color(const char *style)
 }
 
 static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top,
-                      int rows, int cols, const char *message, const char *style)
+                      int rows, int cols, const char *message, const char *style,
+                      struct Nav *history, int hist_count, int hist_pos)
 {
     char status[256], prefix[40];
     size_t i, index, count, top;
     int r;
     top = menu ? menu_top : nav->top;
-    count = menu ? p->nlinks : p->count;
+    count = menu == 2 ? (size_t)hist_count : menu ? p->nlinks : p->count;
     fputs(menu_color(style), stdout);
     fputs("\033[H\033[2J", stdout);
     for (r = 1; r < rows; ++r) {
         index = top + (size_t)(r - 1);
         if (index >= count) break;
         printf("\033[%d;1H", r);
-        if (menu) {
+        if (menu == 2) {
+            struct Nav *item = &history[index];
+            fputs(menu_color(style), stdout);
+            sprintf(prefix, "%c%lu. ", index == (size_t)hist_pos ? '>' : ' ',
+                    (unsigned long)index + 1);
+            fputs(prefix, stdout);
+            if (equal(item->mode, "SEARCH") || equal(item->mode, "TITLES")) {
+                fputs("Search: ", stdout);
+                print_short(item->query, cols - (int)strlen(prefix) - 8);
+            } else print_short(item->query, cols - (int)strlen(prefix));
+        } else if (menu) {
             fputs(menu_color(style), stdout);
             sprintf(prefix, "[L%lu] ", (unsigned long)index + 1);
             fputs(prefix, stdout);
@@ -607,15 +626,17 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
     }
     i = top + (size_t)(rows - 1);
     if (i > count) i = count;
-    if (cols < 45) {
+    if (menu == 2) {
+        sprintf(status, "History %d/%d | # open H return", hist_pos + 1, hist_count);
+    } else if (cols < 45) {
         if (menu) sprintf(status, "L %lu/%lu # l q", (unsigned long)i, (unsigned long)count);
-        else sprintf(status, "%lu/%lu L%lu # B q", (unsigned long)i,
+        else sprintf(status, "%lu/%lu L%lu B/F H q", (unsigned long)i,
                      (unsigned long)count, (unsigned long)p->nlinks);
     } else if (menu) {
         sprintf(status, "Links %lu/%lu | number+Enter open | l return | q quit",
                 (unsigned long)i, (unsigned long)count);
     } else {
-        sprintf(status, "%lu/%lu | %lu links | Space/b /find l/# B q",
+        sprintf(status, "%lu/%lu | %lu links | Space/b /find l/# B/F H q",
                 (unsigned long)i, (unsigned long)count, (unsigned long)p->nlinks);
     }
     status_line(rows, cols, status);
@@ -626,7 +647,7 @@ static void show_help(int rows, int cols, const char *style)
     static const char *items[] = {
         "RetroWiki keys", "Space/f: next page", "b: previous page",
         "j/k: down/up", "g/G: start/end", "/: find text", "n/N: next/prev match",
-        "l: list links", "Number+Enter: follow", "B/Left: article back",
+        "l: list links", "Number+Enter: follow", "B/Left: article back", "F/Right: article forward", "H: browsing history",
         "o: open article", "s: search Wikipedia", "q: quit"
     };
     size_t i, offset, n;
@@ -652,24 +673,25 @@ static int browse_article(struct Client *client, const char *mode,
                           const char *query, const char *section, const char *term)
 {
     struct Page page;
-    struct Nav nav, next, history[HISTORY_LIMIT];
+    struct Nav *nav, next, history[HISTORY_LIMIT];
     size_t menu_top, *top, count, jump, limit;
-    int depth, menu, rows, cols, key, num, newwidth, oldwidth;
+    int hist_count, hist_pos, target, menu, rows, cols, key, num, newwidth, oldwidth;
     char message[256], input[MAX_REQUEST], needle[512];
     memset(&page, 0, sizeof(page));
     memset(history, 0, sizeof(history));
     memset(message, 0, sizeof(message));
-    if (!nav_init(&nav, mode, query, section)) return 1;
-    if (!fetch_page(client, &nav, &page, message, sizeof(message))) {
+    hist_count = 1; hist_pos = 0; nav = &history[0];
+    if (!nav_init(nav, mode, query, section)) return 1;
+    if (!fetch_page(client, nav, &page, message, sizeof(message))) {
         fprintf(stderr, "wiki: %s\n", message);
-        nav_free(&nav); return 1;
+        nav_free(nav); return 1;
     }
-    canonicalize(&nav, &page);
+    canonicalize(nav, &page);
     if (!start_term(term)) {
-        free_page(&page); nav_free(&nav);
+        free_page(&page); nav_free(nav);
         return stream_article(client, mode, query, section);
     }
-    menu = depth = 0; menu_top = 0; needle[0] = '\0';
+    menu = 0; menu_top = 0; needle[0] = '\0';
     while (!stop_pager) {
         if (resize_pager) {
             resize_pager = 0;
@@ -679,18 +701,17 @@ static int browse_article(struct Client *client, const char *mode,
             if (newwidth != client->width) {
                 oldwidth = client->width;
                 client->width = newwidth;
-                if (fetch_page(client, &nav, &page, message, sizeof(message))) {
-                    if (newwidth) nav.top = nav.top * (size_t)oldwidth / (size_t)newwidth;
-                    canonicalize(&nav, &page);
+                if (fetch_page(client, nav, &page, message, sizeof(message))) {
+                    canonicalize(nav, &page);
                 } else client->width = oldwidth;
             }
         }
         rows = terminal_height(); cols = terminal_width();
-        top = menu ? &menu_top : &nav.top;
-        count = menu ? page.nlinks : page.count;
+        top = menu ? &menu_top : &nav->top;
+        count = menu == 2 ? (size_t)hist_count : menu ? page.nlinks : page.count;
         limit = max_top(count, rows);
         if (*top > limit) *top = limit;
-        draw_page(&page, &nav, menu, menu_top, rows, cols, message, client->style);
+        draw_page(&page, nav, menu, menu_top, rows, cols, message, client->style, history, hist_count, hist_pos);
         message[0] = '\0';
         key = read_key();
         if (key < 0) {
@@ -698,14 +719,25 @@ static int browse_article(struct Client *client, const char *mode,
             continue;
         }
         if (key == 'q' || key == 'Q') break;
-        if (key == 'l' || key == 27) {
-            menu = !menu; menu_top = 0; continue;
+        if (key == 'H') {
+            menu = menu == 2 ? 0 : 2;
+            menu_top = (size_t)hist_pos;
+            continue;
         }
-        if (key == 'B' || key == KEY_BACK || key == 127 || key == 8) {
+        if (key == 'l' || key == 27) {
+            menu = key == 27 ? 0 : menu == 1 ? 0 : 1;
+            menu_top = 0; continue;
+        }
+        if (key == 'B' || key == KEY_BACK || key == 127 || key == 8 ||
+                key == 'F' || key == KEY_FORWARD) {
             if (menu) { menu = 0; continue; }
-            if (!depth) { strcpy(message, "No previous article"); continue; }
-            if (fetch_page(client, &history[depth - 1], &page, message, sizeof(message))) {
-                nav_free(&nav); nav = history[--depth]; canonicalize(&nav, &page);
+            target = hist_pos + (key == 'F' || key == KEY_FORWARD ? 1 : -1);
+            if (target < 0 || target >= hist_count) {
+                strcpy(message, target < 0 ? "No previous article" : "No forward article");
+                continue;
+            }
+            if (fetch_page(client, &history[target], &page, message, sizeof(message))) {
+                hist_pos = target; nav = &history[hist_pos]; canonicalize(nav, &page);
             }
             continue;
         }
@@ -731,7 +763,7 @@ static int browse_article(struct Client *client, const char *mode,
                 strcpy(needle, input);
             }
             if (key == '/' && (stop_pager || resize_pager)) continue;
-            if (!find_text(&page, &nav.top, needle, key == 'N')) strcpy(message, "Not found");
+            if (!find_text(&page, &nav->top, needle, key == 'N')) strcpy(message, "Not found");
             continue;
         }
         if ((key >= '0' && key <= '9') || key == 'o' || key == 's') {
@@ -740,21 +772,36 @@ static int browse_article(struct Client *client, const char *mode,
                             input, sizeof(input) - 100, 0)) continue;
                 if (!nav_init(&next, key == 'o' ? "GET" : "SEARCH", input, "")) break;
             } else {
-                if (!prompt(rows, cols, "Link: ", input, 12, key)) continue;
+                if (!prompt(rows, cols, menu == 2 ? "History: " : "Link: ", input, 12, key)) continue;
+                if (menu == 2) {
+                    if (!parse_number(input, &num) || num < 1 || num > hist_count) {
+                        strcpy(message, "No such history entry"); continue;
+                    }
+                    target = num - 1;
+                    if (target == hist_pos || fetch_page(client, &history[target], &page,
+                            message, sizeof(message))) {
+                        hist_pos = target; nav = &history[hist_pos];
+                        canonicalize(nav, &page); menu = 0;
+                    }
+                    continue;
+                }
                 if (!parse_number(input, &num) || num < 1 || (size_t)num > page.nlinks) {
                     strcpy(message, "No such link"); continue;
                 }
                 if (!nav_init(&next, "PATH", page.links[num - 1].path, "")) break;
             }
             if (fetch_page(client, &next, &page, message, sizeof(message))) {
-                if (depth == HISTORY_LIMIT) {
+                /* New successful navigation replaces the forward branch. */
+                while (hist_count > hist_pos + 1) nav_free(&history[--hist_count]);
+                if (hist_count == HISTORY_LIMIT) {
                     nav_free(&history[0]);
                     memmove(history, history + 1, (HISTORY_LIMIT - 1) * sizeof(*history));
-                    --depth;
+                    --hist_count;
                 }
-                history[depth++] = nav;
-                nav = next;
-                canonicalize(&nav, &page);
+                hist_pos = hist_count++;
+                history[hist_pos] = next;
+                nav = &history[hist_pos];
+                canonicalize(nav, &page);
                 menu = 0; menu_top = 0;
             } else nav_free(&next);
             continue;
@@ -762,8 +809,7 @@ static int browse_article(struct Client *client, const char *mode,
         if (key == '?' || key == 'h') show_help(rows, cols, client->style);
     }
     finish_term();
-    nav_free(&nav);
-    while (depth) nav_free(&history[--depth]);
+    while (hist_count) nav_free(&history[--hist_count]);
     free_page(&page);
     return 0;
 }

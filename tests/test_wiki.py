@@ -12,6 +12,9 @@ import socket
 import subprocess
 import threading
 import unittest
+import sys
+from types import SimpleNamespace, ModuleType
+from unittest.mock import patch
 
 import server
 
@@ -39,6 +42,8 @@ is downtown.<sup class="reference">[1]</sup><br>Next line. <a href="./City_Hall"
 
 class Fixture:
     def article(self, query, mode):
+        if query == "Ontario":
+            return "Ontario", "<h1>Ontario</h1><p>Province of Canada.</p>", "Ontario"
         if query == "City_Hall":
             return "City Hall", "<h1>City Hall</h1><p>Municipal building. <a href='./Toronto'>Toronto</a>.</p>", "City_Hall"
         if query.lower() != "toronto" and mode != "RANDOM":
@@ -47,6 +52,45 @@ class Fixture:
 
     def search(self, query, titles):
         return [("Toronto", "Toronto", "" if titles else "City in Canada")]
+
+
+class LibzimCompatibility(unittest.TestCase):
+    def test_old_and_new_fulltext_results(self):
+        class Query:
+            def set_query(self, query):
+                self.query = query
+                return self
+
+        class OldSearch:
+            def getResults(self, offset, count):
+                self.args = (offset, count)
+                return ["Toronto", b"Ontario"]
+
+        class NewSearch:
+            def get_results(self, offset, count):
+                self.args = (offset, count)
+                return [SimpleNamespace(path="Toronto", title="Toronto",
+                                        snippet="A <b>city</b>"),
+                        SimpleNamespace(path="Ontario")]
+
+        package = ModuleType("libzim")
+        package.__path__ = []
+        module = ModuleType("libzim.search")
+        module.Query = Query
+        backend = server.ZimBackend.__new__(server.ZimBackend)
+        backend.lock = threading.Lock()
+        backend.archive = SimpleNamespace(get_entry_by_path=lambda path:
+                                           SimpleNamespace(path=path, title=path))
+        with patch.dict(sys.modules, {"libzim": package, "libzim.search": module}):
+            for result, expected in (
+                (OldSearch(), [("Toronto", "Toronto", ""), ("Ontario", "Ontario", "")]),
+                (NewSearch(), [("Toronto", "Toronto", "A city"), ("Ontario", "Ontario", "")]),
+            ):
+                backend.searcher = SimpleNamespace(search=lambda query: result)
+                self.assertEqual(backend.search("Toronto"), expected)
+                self.assertEqual(result.args, (0, 20))
+        backend.suggest = SimpleNamespace(suggest=lambda query: OldSearch())
+        self.assertEqual(backend.search("Tor", titles=True)[0], ("Toronto", "Toronto", ""))
 
 
 class Integration(unittest.TestCase):
@@ -196,6 +240,31 @@ class Integration(unittest.TestCase):
             data = read_until(b"Municipal building")
             self.assertIn(b"City Hall", data)
             os.write(master, b"B")
+            read_until(b"Toronto is a city")
+            os.write(master, b"H")
+            data = read_until(b"History 1/2")
+            self.assertIn(b">1. Toronto", data)
+            self.assertIn(b"2. City_Hall", data)
+            os.write(master, b"2\r")
+            read_until(b"Municipal building")
+            os.write(master, b"\x1b[D")
+            read_until(b"Toronto is a city")
+            # A failed open must not discard our forward history.
+            os.write(master, b"oMissing\r")
+            read_until(b"Article not found")
+            os.write(master, b"\x1b[C")
+            read_until(b"Municipal building")
+            os.write(master, b"B")
+            read_until(b"Toronto is a city")
+            os.write(master, b"oOntario\r")
+            read_until(b"Province of Canada")
+            os.write(master, b"F")
+            read_until(b"No forward article")
+            os.write(master, b"H")
+            data = read_until(b"History 2/2")
+            self.assertIn(b">2. Ontario", data)
+            self.assertNotIn(b"City_Hall", data)
+            os.write(master, b"1\r")
             read_until(b"Toronto is a city")
             os.write(master, b"/Government\r")
             read_until(b"Government")

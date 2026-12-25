@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.3: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.4: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import posixpath
@@ -439,6 +439,12 @@ def render(blocks, encoding, style, width):
         return ("\n".join(lines).rstrip() + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
     return ("\n".join(lines) + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
 
+def search_results(search, offset=0, count=20):
+    # python-libzim has shipped both camelCase and snake_case methods.
+    get_results = getattr(search, "get_results", None) or getattr(search, "getResults")
+    return get_results(offset, count)
+
+
 class ZimBackend:
     def __init__(self, filename):
         from libzim.reader import Archive
@@ -469,12 +475,11 @@ class ZimBackend:
 
     def _suggest(self, query):
         suggestion = self.suggest.suggest(query)
-        get_results = getattr(suggestion, "get_results", None) or suggestion.getResults
-        results = get_results(0, 20)
+        results = search_results(suggestion)
         out = []
         for result in results:
             # libzim releases have returned paths or suggestion result objects.
-            path = result if isinstance(result, str) else result.path
+            path = result.decode("utf-8") if isinstance(result, bytes) else result if isinstance(result, str) else result.path
             entry = self.archive.get_entry_by_path(path)
             out.append((entry.title, entry.path, ""))
         return out
@@ -486,17 +491,19 @@ class ZimBackend:
             if self.searcher is None:
                 raise RequestError("No full-text index; try wiki -T instead")
             from libzim.search import Query
-            results = self.searcher.search(Query().set_query(query)).get_results(0, 20)
+            results = search_results(self.searcher.search(Query().set_query(query)))
             out = []
             for result in results:
-                if isinstance(result, str):
-                    entry = self.archive.get_entry_by_path(result)
+                if isinstance(result, (str, bytes)):
+                    path = result.decode("utf-8") if isinstance(result, bytes) else result
+                    entry = self.archive.get_entry_by_path(path)
                     out.append((entry.title, entry.path, ""))
                 else:
-                    snippet = result.snippet or ""
+                    snippet = getattr(result, "snippet", "") or ""
                     if snippet:
                         snippet = html.fromstring("<div>" + snippet + "</div>").text_content()
-                    out.append((result.title, result.path, clean(snippet)))
+                    title = getattr(result, "title", "") or self.archive.get_entry_by_path(result.path).title
+                    out.append((title, result.path, clean(snippet)))
             return out
 
     def article(self, query, mode):

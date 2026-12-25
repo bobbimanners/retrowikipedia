@@ -1,4 +1,4 @@
-# RetroWiki 0.3
+# RetroWiki 0.4
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -146,15 +146,22 @@ followable. All navigation is local to the ZIM archive.
 | n / N | Next / previous match |
 | l | Toggle link list |
 | digits, Enter | Follow numbered link |
-| B / Left / Backspace | Previous article (or leave link list) |
+| B / Left / Backspace | Previous article (or leave menu) |
+| F / Right | Forward to next history entry |
+| H | Show browsing history (number + Enter jumps directly) |
 | o | Open an article by title |
 | s | Search the Wikipedia index |
 | ? / h | Help |
 | q | Quit |
 
-Article history retains up to 32 destinations with their scroll positions.
-Returning to an article fetches it again rather than retaining all those
-articles in RAM. The active article is limited to an 8 MiB rendered
+Article history retains up to 64 destinations with their scroll positions.
+The history list (H) shows the entire chronological trail; > marks the current
+entry. You can scroll the list and type its entry number followed by Enter
+to jump to it. Back and Forward move a cursor through this trail. A new
+successful article lookup or search after going back discards the forward
+branch; failed lookups preserve it. Returning to an article fetches it
+again rather than retaining all those articles in RAM. History is in-memory
+for the current client session, not saved to disk. The active article is limited to an 8 MiB rendered
 response; use --no-pager for larger articles. In-article find is
 case-insensitive for ASCII characters, and matches within a rendered
 line. External URLs, citation anchors and same-page fragment links are not
@@ -263,7 +270,8 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
-Version 0.3 adds interactive navigation to the Unix man-style viewer.
+Version 0.4 adds two-way navigation history and compatibility with old and new
+python-libzim search APIs (getResults and get_results).
 One archive per server; no authentication, server session management,
 image conversion, or multi-archive selection yet.
 The renderer is intentionally server-side. New client display profiles
