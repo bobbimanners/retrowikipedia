@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.4: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.5: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import posixpath
@@ -28,6 +28,9 @@ class Block:
     text: str
     level: int = 0
     cells: tuple = ()
+    table_id: int = 0
+    layout: tuple = ()  # (column, colspan, is_header) per original cell
+    table_header: bool = False
 
 
 def clean(text):
@@ -65,11 +68,14 @@ def wrap(text, width):
             out.append(line)
             line = ""
         if columns(word) > width:
-            for c in word:
-                if line and columns(line + c) > width:
-                    out.append(line)
-                    line = ""
-                line += c
+            # Keep a citation or numbered link intact when breaking a
+            # long run (e.g. [145][146][147] in a narrow table footer).
+            for token in re.findall(r"\[L?\d+\]|\[[a-z]\]|.", word):
+                for c in ([token] if columns(token) <= width else list(token)):
+                    if line and columns(line + c) > width:
+                        out.append(line)
+                        line = ""
+                    line += c
         else:
             line += (" " if line else "") + word
     if line:
@@ -217,18 +223,32 @@ def article_blocks(source, linker=None):
     def inl(el, skip=()):
         return inline(el, skip, linker)
 
-    def emit(kind, text="", level=0, cells=()):
+    def emit(kind, text="", level=0, cells=(), table_id=0, layout=(), table_header=False):
         text = clean(text)
         cells = tuple(clean(c) for c in cells)
         if text or any(cells):
-            blocks.append(Block(kind, text, level, cells))
+            blocks.append(Block(kind, text, level, cells, table_id, layout, table_header))
+
+    table_number = 0
+
+    def span(cell, attr):
+        try:
+            return max(1, min(1000 if attr == "rowspan" else 64, int(cell.get(attr, "1"))))
+        except ValueError:
+            return 1
 
     def table(el):
+        nonlocal table_number
+        table_number += 1
+        table_id = table_number
+        occupied = {}  # logical column -> first row where it becomes free
+        row_index = -1
         info = bool(classes(el) & {"infobox", "infobox_v2", "infobox_v3"})
         for row in el.xpath("./caption|./tr|./thead/tr|./tbody/tr|./tfoot/tr"):
             if row.tag == "caption":
                 emit("infohead" if info else "caption", inl(row))
                 continue
+            row_index += 1
             children = [c for c in row if c.tag in ("th", "td")]
             if info and (classes(row) & {"infobox-image", "infobox-map"} or
                          any(classes(c) & {"infobox-image", "infobox-map"}
@@ -245,7 +265,25 @@ def article_blocks(source, linker=None):
                 emit("infohead" if children[0].tag == "th" or
                      "infobox-header" in classes(children[0]) else "infonote", cells[0])
             else:
-                emit("info" if info else "table", cells=cells)
+                if info:
+                    emit("info", cells=cells)
+                else:
+                    layout = []
+                    col = 0
+                    for cell in children:
+                        ncol = span(cell, "colspan")
+                        while any(occupied.get(j, 0) > row_index
+                                  for j in range(col, col + ncol)):
+                            col += 1
+                        layout.append((col, ncol, cell.tag == "th"))
+                        until = row_index + span(cell, "rowspan")
+                        for j in range(col, col + ncol):
+                            occupied[j] = until
+                        col += ncol
+                    header = bool(children) and (all(c.tag == "th" for c in children)
+                                                 or row.getparent().tag == "thead")
+                    emit("table", cells=cells, table_id=table_id,
+                         layout=tuple(layout), table_header=header)
 
     def walk(el, depth=0):
         if not isinstance(el.tag, str):
@@ -332,6 +370,209 @@ THEMES["ANSI-DARK"]["link"] = "1;4;37;40"
 THEMES["ANSI-LIGHT"]["link"] = "1;4;30;47"
 THEMES["ANSI-CLASSIC"]["link"] = "1;33;44"
 
+# Terminal table layout works on visible text (including numbered links),
+# before ANSI styling. No terminal escape codes participate in width math.
+NUMERIC = re.compile(r"^[+\-−–]?\s*[\$£€]?\s*\d[\d,.\s]*(?:%|‰)?$")
+ANNOTATIONS = re.compile(r"(?:\s*\[(?:L\d+|\d+|[a-z])\])+$")
+
+
+def numeric_parts(text):
+    """Split trailing link/citation markers from a numeric value."""
+    m = ANNOTATIONS.search(text)
+    if m:
+        return text[:m.start()].rstrip(), text[m.start():].strip()
+    return text, ""
+
+
+def cell_pad(text, width, right=False):
+    spaces = " " * max(0, width - columns(text))
+    return spaces + text if right else text + spaces
+
+
+def logical_cells(row):
+    return row.layout or tuple((i, 1, False) for i in range(len(row.cells)))
+
+
+def table_lines(rows, convert, available):
+    """Yield (text, role) for one HTML table.
+
+    Single-cell colspans get the whole merged width; rowspans reserve their
+    grid positions on later rows. If sensible minimum widths cannot fit,
+    emit a header-labelled vertical record instead of mangling a table.
+    """
+    ncols = max((col + span for r in rows for col, span, _ in logical_cells(r)), default=0)
+    if not ncols:
+        return
+    data = [(r, [(col, span, convert(cell), header)
+                 for (col, span, header), cell in zip(logical_cells(r), r.cells)])
+            for r in rows]
+    if not available:
+        # Preserve the traditional line-oriented pipe output.
+        for _, cells in data:
+            fields = []
+            for col, span, text, _ in cells:
+                while len(fields) < col:
+                    fields.append("")
+                fields.append(text)
+                if col + span < ncols:
+                    fields.extend([""] * (span - 1))
+            yield " | ".join(fields).rstrip(), "base"
+        return
+
+    # Capture hierarchical column headings for narrow-screen record views.
+    headings = [[] for _ in range(ncols)]
+    values = [[] for _ in range(ncols)]
+    leading_headers = True
+    for row, cells in data:
+        if not row.table_header:
+            leading_headers = False
+        for col, span, text, _ in cells:
+            if row.table_header and leading_headers and text:
+                for j in range(col, col + span):
+                    if text not in headings[j]:
+                        headings[j].append(text)
+            elif not row.table_header and span == 1 and text:
+                values[col].append(text)
+
+    def number_like(s):
+        core, _ = numeric_parts(s)
+        return bool(NUMERIC.fullmatch(core)) or core in ("-", "--", "—", "–", "−", "N/A")
+
+    numeric = [bool(v) and sum(number_like(s) for s in v) * 3 >= len(v) * 2 for v in values]
+    core_width = [0] * ncols
+    annotation_width = [0] * ncols
+    preferred = [1] * ncols
+    minimum = [1] * ncols
+    for row, cells in data:
+        for col, span, text, _ in cells:
+            if span != 1:
+                continue
+            preferred[col] = max(preferred[col], columns(text))
+            # Text may wrap, but avoid columns narrower than their link IDs.
+            marker_width = max((columns(m.group()) for m in VISIBLE_LINK.finditer(text)), default=0)
+            minimum[col] = max(minimum[col], min(8, columns(text)), marker_width)
+            if numeric[col] and not row.table_header and number_like(text):
+                core, annotation = numeric_parts(text)
+                core_width[col] = max(core_width[col], columns(core))
+                annotation_width[col] = max(annotation_width[col], columns(annotation))
+
+    for col in range(ncols):
+        if numeric[col]:
+            wanted = core_width[col] + (annotation_width[col] + 1 if annotation_width[col] else 0)
+            preferred[col] = max(preferred[col], wanted)
+            minimum[col] = max(minimum[col], wanted)
+
+    separator = 3
+    budget = available - separator * (ncols - 1)
+    if budget < sum(minimum):
+        # Retain original header associations and row boundaries; span
+        # continuations are intentionally blank, not shifted left.
+        seen_data = False
+        for row, cells in data:
+            if row.table_header:
+                # A later full-span heading or source note is real content,
+                # not merely a column label.
+                if seen_data:
+                    for _, span, text, _ in cells:
+                        if span == ncols:
+                            yield "", "base"
+                            for chunk in wrap(text, available):
+                                yield chunk, "subheading"
+                continue
+            seen_data = True
+            first = True
+            for col, span, text, _ in cells:
+                if not text:
+                    continue
+                if span == ncols:
+                    label = ""
+                elif headings[col]:
+                    label = " / ".join(headings[col])
+                else:
+                    label = "Column %d" % (col + 1)
+                if first:
+                    yield "", "base"
+                    first = False
+                if label:
+                    for chunk in wrap(label + ":", available):
+                        yield chunk, "label"
+                    child_indent = 2 if available >= 12 else 0
+                else:
+                    child_indent = 0
+                for chunk in wrap(text, available - child_indent):
+                    yield " " * child_indent + chunk, "base"
+        # A header-only table is rare but should not lose all content.
+        if all(row.table_header for row, _ in data):
+            for _, cells in data:
+                for _, _, text, _ in cells:
+                    for chunk in wrap(text, available):
+                        yield chunk, "subheading"
+        return
+
+    widths = preferred[:]
+    # Shrink wider text columns first. Numeric values and marker suffixes
+    # retain enough room to align without splitting the number.
+    excess = sum(widths) - budget
+    while excess > 0:
+        col = max(range(ncols), key=lambda j: widths[j] - minimum[j])
+        step = min(excess, max(1, (widths[col] - minimum[col]) // 2))
+        widths[col] -= step
+        excess -= step
+    # For compact tables don't expand to the entire terminal. Spanning cells
+    # can use unused room if this helps, otherwise they wrap in merged columns.
+    for row, cells in data:
+        for col, span, text, _ in cells:
+            if span <= 1 or not row.table_header:
+                continue
+            space = sum(widths[col:col + span]) + separator * (span - 1)
+            extra = min(max(0, columns(text) - space), budget - sum(widths))
+            if extra:
+                each, remainder = divmod(extra, span)
+                for j in range(span):
+                    widths[col + j] += each + (1 if j < remainder else 0)
+
+    rule = "-+-".join("-" * w for w in widths)
+    for rindex, (row, cells) in enumerate(data):
+        # Fill unused grid slots from rowspans or ragged markup with blanks.
+        segments = []
+        next_col = 0
+        for col, span, text, _ in cells:
+            while next_col < col:
+                segments.append((widths[next_col], [""]))
+                next_col += 1
+            span_width = sum(widths[col:col + span]) + separator * (span - 1)
+            if span == 1 and numeric[col] and not row.table_header and number_like(text):
+                core, annotation = numeric_parts(text)
+                if annotation_width[col]:
+                    body = (cell_pad(core, core_width[col], True) + " " +
+                            cell_pad(annotation, annotation_width[col]))
+                    chunks = [cell_pad(body, span_width)]
+                else:
+                    chunks = [cell_pad(core, span_width, True)]
+            elif row.table_header and span == 1 and numeric[col] and annotation_width[col]:
+                # The year column, for instance, reserves room for [L386].
+                # Align its header over the number rather than over the link.
+                chunks = [cell_pad(cell_pad(chunk, core_width[col], True), span_width)
+                          for chunk in wrap(text, span_width)]
+            else:
+                chunks = [cell_pad(chunk, span_width, row.table_header and
+                                   span == 1 and numeric[col])
+                          for chunk in wrap(text, span_width)]
+            segments.append((span_width, chunks))
+            next_col = col + span
+        while next_col < ncols:
+            segments.append((widths[next_col], [""]))
+            next_col += 1
+        height = max((len(chunks) for _, chunks in segments), default=1)
+        for y in range(height):
+            yield " | ".join(cell_pad(chunks[y] if y < len(chunks) else "", w)
+                             for w, chunks in segments).rstrip(), (
+                                 "subheading" if row.table_header else
+                                 "caption" if len(cells) == 1 and cells[0][1] == ncols else "base")
+        if row.table_header and (rindex + 1 == len(data) or not data[rindex + 1][0].table_header):
+            yield rule, "subheading"
+
+
 def render(blocks, encoding, style, width):
     theme = THEMES.get(style)
     explicit = theme is not None and style != "ANSI"
@@ -376,7 +617,7 @@ def render(blocks, encoding, style, width):
             return
         # Use the smaller available width for hanging indents; avoids
         # overshooting the requested width on all continuation lines.
-        for j, row in enumerate(wrap(text, max(1, measure - max(indent, continuation)))):
+        for j, row in enumerate(wrap(text, max(1, measure - margin - max(indent, continuation)))):
             line(row, role, indent if j == 0 else continuation)
 
     # Keep a consistent info label column for the article; limit wide labels
@@ -384,6 +625,11 @@ def render(blocks, encoding, style, width):
     label_width = min(26, max(8, measure // 3),
                       max((columns(convert(b.cells[0])) for b in blocks
                            if b.kind == "info" and b.cells), default=8))
+    grouped = {}
+    for block in blocks:
+        if block.kind == "table":
+            grouped.setdefault(block.table_id, []).append(block)
+    rendered_tables = set()
     previous = None
     for block in blocks:
         kind, text = block.kind, convert(block.text)
@@ -395,7 +641,15 @@ def render(blocks, encoding, style, width):
                 line()
         elif previous and previous.startswith("info") and not kind.startswith("info"):
             line()
-        if kind in ("info", "table"):
+        if kind == "table":
+            if block.table_id not in rendered_tables:
+                rendered_tables.add(block.table_id)
+                available = max(1, measure - 2 * margin) if width else 0
+                for row, role in table_lines(grouped[block.table_id], convert, available):
+                    line(row, role, margin if width else 0)
+                if width:
+                    line()
+        elif kind == "info":
             cells = [convert(c) for c in block.cells]
             if not width:
                 line(" | ".join(cells) if cells else text)
@@ -406,7 +660,7 @@ def render(blocks, encoding, style, width):
                     text_rows(value, "base", margin + 2)
                 else:
                     head = label + " " * (label_width - columns(label)) + "  "
-                    wrap_width = max(1, measure - margin - label_width - 2)
+                    wrap_width = max(1, measure - 2 * margin - label_width - 2)
                     for j, row in enumerate(wrap(value, wrap_width)):
                         line((head if j == 0 else " " * columns(head)) + row,
                              "base", margin, len(label) if j == 0 else 0)

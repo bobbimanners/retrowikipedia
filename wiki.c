@@ -1,4 +1,4 @@
-/* RetroWiki v0.4, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.5, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _DEFAULT_SOURCE
 #include <sys/types.h>
@@ -630,13 +630,13 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
         sprintf(status, "History %d/%d | # open H return", hist_pos + 1, hist_count);
     } else if (cols < 45) {
         if (menu) sprintf(status, "L %lu/%lu # l q", (unsigned long)i, (unsigned long)count);
-        else sprintf(status, "%lu/%lu L%lu B/F H q", (unsigned long)i,
+        else sprintf(status, "%lu/%lu L%lu b/f H q", (unsigned long)i,
                      (unsigned long)count, (unsigned long)p->nlinks);
     } else if (menu) {
         sprintf(status, "Links %lu/%lu | number+Enter open | l return | q quit",
                 (unsigned long)i, (unsigned long)count);
     } else {
-        sprintf(status, "%lu/%lu | %lu links | Space/b /find l/# B/F H q",
+        sprintf(status, "%lu/%lu | %lu links | ^F/^B /find l/# b/f H q",
                 (unsigned long)i, (unsigned long)count, (unsigned long)p->nlinks);
     }
     status_line(rows, cols, status);
@@ -645,9 +645,9 @@ static void draw_page(struct Page *p, struct Nav *nav, int menu, size_t menu_top
 static void show_help(int rows, int cols, const char *style)
 {
     static const char *items[] = {
-        "RetroWiki keys", "Space/f: next page", "b: previous page",
+        "RetroWiki keys", "Space/^F: next page", "^B: previous page",
         "j/k: down/up", "g/G: start/end", "/: find text", "n/N: next/prev match",
-        "l: list links", "Number+Enter: follow", "B/Left: article back", "F/Right: article forward", "H: browsing history",
+        "l: list links", "Number+Enter: follow", "b/Left: article back", "f/Right: article forward", "H: browsing history",
         "o: open article", "s: search Wikipedia", "q: quit"
     };
     size_t i, offset, n;
@@ -660,10 +660,10 @@ static void show_help(int rows, int cols, const char *style)
             printf("\033[%d;1H", row);
             print_short(items[i], cols);
         }
-        status_line(rows, cols, "Space/b more | any key return");
+        status_line(rows, cols, "Space/^B more | any key return");
         k = read_key();
-        if (k == ' ' && i < n) offset = i;
-        else if (k == 'b' && offset) offset = offset > (size_t)(rows - 1) ?
+        if ((k == ' ' || k == 6 || k == KEY_PGDN) && i < n) offset = i;
+        else if ((k == 2 || k == KEY_PGUP) && offset) offset = offset > (size_t)(rows - 1) ?
                 offset - (size_t)(rows - 1) : 0;
         else break;
     }
@@ -728,10 +728,10 @@ static int browse_article(struct Client *client, const char *mode,
             menu = key == 27 ? 0 : menu == 1 ? 0 : 1;
             menu_top = 0; continue;
         }
-        if (key == 'B' || key == KEY_BACK || key == 127 || key == 8 ||
-                key == 'F' || key == KEY_FORWARD) {
+        if (key == 'b' || key == 'B' || key == KEY_BACK || key == 127 || key == 8 ||
+                key == 'f' || key == 'F' || key == KEY_FORWARD) {
             if (menu) { menu = 0; continue; }
-            target = hist_pos + (key == 'F' || key == KEY_FORWARD ? 1 : -1);
+            target = hist_pos + (key == 'f' || key == 'F' || key == KEY_FORWARD ? 1 : -1);
             if (target < 0 || target >= hist_count) {
                 strcpy(message, target < 0 ? "No previous article" : "No forward article");
                 continue;
@@ -741,11 +741,11 @@ static int browse_article(struct Client *client, const char *mode,
             }
             continue;
         }
-        if (key == ' ' || key == 'f' || key == KEY_PGDN) {
+        if (key == ' ' || key == 6 || key == KEY_PGDN) {
             jump = (size_t)(rows > 3 ? rows - 2 : 1);
             *top = *top + jump > limit ? limit : *top + jump; continue;
         }
-        if (key == 'b' || key == KEY_PGUP) {
+        if (key == 2 || key == KEY_PGUP) {
             jump = (size_t)(rows > 3 ? rows - 2 : 1);
             *top = *top > jump ? *top - jump : 0; continue;
         }

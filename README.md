@@ -1,4 +1,4 @@
-# RetroWiki 0.4
+# RetroWiki 0.5
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -90,7 +90,7 @@ as the next lookup, or follow the numbered results in the interactive pager.
 - Terminal: detect width with TIOCGWINSZ (fallback COLUMNS, then 80).
   Styled title, headings, facts, captions and references on recognized
   ANSI-compatible terminals. Prose is capped at 112 columns, with smaller
-  or no margins on narrow screens.
+  or no margins on narrow screens. Left and right prose margins match.
   Locale determines UTF-8 vs ASCII. When both stdin and stdout are
   terminals and TERM is ANSI-compatible, the built-in pager is used.
   Otherwise output is streamed without interactive navigation.
@@ -105,9 +105,15 @@ as the next lookup, or follow the numbered results in the interactive pager.
 - Paragraphs, headings, nested lists, captions, and simple tables/infobox
   rows are supported. Lead infoboxes follow the introductory prose.
   Infobox labels and values line up at normal terminal widths (with hanging
-  indents); at widths below 45 columns they stack vertically. Other tables
-  use pipe-separated cells (not a full table layout engine). Pipe mode also
-  uses pipe-separated infobox cells. Captions are retained where identifiable;
+  indents); at widths below 45 columns they stack vertically. Regular
+  tables calculate shared column widths, align numbers to the right, reserve
+  room for trailing numbered links and references, highlight headings,
+  and wrap long text within its own cell. Colspan merges column widths;
+  rowspan reserves empty grid positions on later rows. Wide tables use a
+  labelled vertical record layout when they cannot fit legibly. This is
+  a text renderer, not a full CSS/HTML table engine. Pipe mode still emits
+  one pipe-separated line per source row, without ANSI or wrapping.
+  Captions are retained where identifiable;
   map controls, navigation boxes and other UI debris are suppressed.
   Inline punctuation and links stay together. Citation numbers are subdued
   in ANSI mode. Images are not transmitted. Inline bold/italics and
@@ -136,8 +142,8 @@ followable. All navigation is local to the ZIM archive.
 
 | Key | Action |
 | --- | --- |
-| Space / f / Page Down | Next screen |
-| b / Page Up | Previous screen |
+| Space / Ctrl-F / Page Down | Next screen |
+| Ctrl-B / Page Up | Previous screen |
 | j / Down / Enter | Scroll down |
 | k / Up | Scroll up |
 | g / Home | Start |
@@ -146,8 +152,8 @@ followable. All navigation is local to the ZIM archive.
 | n / N | Next / previous match |
 | l | Toggle link list |
 | digits, Enter | Follow numbered link |
-| B / Left / Backspace | Previous article (or leave menu) |
-| F / Right | Forward to next history entry |
+| b / B / Left / Backspace | Previous article (or leave menu) |
+| f / F / Right | Forward to next history entry |
 | H | Show browsing history (number + Enter jumps directly) |
 | o | Open an article by title |
 | s | Search the Wikipedia index |
@@ -270,8 +276,9 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
-Version 0.4 adds two-way navigation history and compatibility with old and new
-python-libzim search APIs (getResults and get_results).
+Version 0.5 adds adaptive column-based table rendering and separates page
+movement (Ctrl-B/Ctrl-F) from history (b/f). Version 0.4 added two-way
+navigation history and compatibility with both python-libzim search APIs.
 One archive per server; no authentication, server session management,
 image conversion, or multi-archive selection yet.
 The renderer is intentionally server-side. New client display profiles

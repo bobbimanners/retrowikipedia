@@ -93,6 +93,74 @@ class LibzimCompatibility(unittest.TestCase):
         self.assertEqual(backend.search("Tor", titles=True)[0], ("Toronto", "Toronto", ""))
 
 
+class TableLayout(unittest.TestCase):
+    POP = """<table><caption>Population history</caption>
+    <tr><th>Year</th><th>Population</th><th>Change</th></tr>
+    <tr><th>1834</th><td>9,252</td><td>—</td></tr>
+    <tr><th>1841</th><td>14,249</td><td>+54.0%</td></tr>
+    <tr><th>1996 [L386]</th><td>2,385,421</td><td>+4.8%</td></tr>
+    <tr><th>2021 [L13]</th><td>2,794,356</td><td>+2.3%</td></tr>
+    <tr><td colspan="3">Source: [145][146][147][148][149][150]</td></tr>
+    </table>"""
+
+    def render(self, article, width, style="PLAIN"):
+        return server.render(server.article_blocks(article), "UTF8", style, width).decode()
+
+    def test_population_alignment(self):
+        for width in (40, 80, 200):
+            lines = self.render(self.POP, width).splitlines()
+            header = next(line for line in lines if "Year" in line)
+            rows = [line for line in lines if re.match(r"^\s*(1834|1841|1996|2021)", line)]
+            self.assertEqual(len(rows), 4)
+            positions = [i for i, c in enumerate(header) if c == "|"]
+            for row in rows:
+                self.assertEqual([i for i, c in enumerate(row) if c == "|"], positions)
+                self.assertEqual(row.index(row.lstrip()[:4]), header.index("Year"))
+            self.assertEqual(len({row.split("|")[1].rstrip().__len__() for row in rows}), 1)
+            self.assertEqual(len({row.split("|")[2].rstrip().__len__() for row in rows}), 1)
+            self.assertTrue(any("-+-" in line for line in lines))
+            self.assertTrue(all(server.columns(line) <= min(width, 112) for line in lines))
+            self.assertTrue(any("Source:" in line for line in lines))
+        narrow = self.render(self.POP, 22)
+        self.assertIn("Year:", narrow)
+        self.assertIn("Population:", narrow)
+        self.assertIn("2,794,356", narrow)
+        self.assertIn("[149]", narrow)  # don't split a citation marker
+        self.assertTrue(all(server.columns(line) <= 22 for line in narrow.splitlines()))
+        pipe = self.render(self.POP, 0)
+        self.assertIn("1834 | 9,252 | —", pipe)
+
+    def test_merged_and_wrapped_cells(self):
+        source = """<table><thead><tr><th rowspan="2">Year</th><th colspan="2">Statistics</th></tr>
+        <tr><th>Population</th><th>Notes</th></tr></thead>
+        <tr><td rowspan="2">2021</td><td>1000</td><td>A long description that wraps across multiple lines on a small terminal</td></tr>
+        <tr><td>2000</td><td>Another note</td></tr>
+        <tr><td colspan="3">Source: data from the fixture</td></tr></table>
+        <table><tr><th>Name</th><th>Value</th></tr><tr><td>Other table</td><td>500</td></tr></table>"""
+        blocks = server.article_blocks(source)
+        rows = [b for b in blocks if b.kind == "table"]
+        self.assertEqual(rows[1].layout[0][0], 1)
+        self.assertEqual(rows[3].layout[0][0], 1)
+        self.assertNotEqual(rows[0].table_id, rows[-1].table_id)
+        for width in (10, 22, 40, 80):
+            out = self.render(source, width)
+            self.assertTrue(all(server.columns(line) <= width for line in out.splitlines()), out)
+            self.assertIn("1000", out)
+            self.assertIn("2000", out)
+            self.assertIn("500", out)
+            self.assertIn("Source:", out)
+        out = self.render(source, 40)
+        self.assertIn("Statistics", out)
+        self.assertIn("Another", out)
+        self.assertIn("Other table", out)
+
+    def test_table_theme_and_marker_width(self):
+        text = self.render(self.POP, 40, "ANSI-CLASSIC")
+        self.assertIn("\x1b[0;1;33;44m[L386]", text)
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        self.assertTrue(all(server.columns(line) == 40 for line in plain.splitlines()))
+
+
 class Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -233,13 +301,17 @@ class Integration(unittest.TestCase):
             first = read_until(b"1 links")
             self.assertIn(b"[L1]", first)
             self.assertIn(b"Toronto", first)
+            os.write(master, b"\x06")   # Ctrl-F pages, not history
+            read_until(b"\x1b[7m21/")
+            os.write(master, b"\x02")   # Ctrl-B pages back
+            read_until(b"\x1b[7m11/")
             os.write(master, b"l")
             data = read_until(b"Links 1/1")
             self.assertIn(b"City Hall", data)
             os.write(master, b"1\r")
             data = read_until(b"Municipal building")
             self.assertIn(b"City Hall", data)
-            os.write(master, b"B")
+            os.write(master, b"b")
             read_until(b"Toronto is a city")
             os.write(master, b"H")
             data = read_until(b"History 1/2")
@@ -252,13 +324,13 @@ class Integration(unittest.TestCase):
             # A failed open must not discard our forward history.
             os.write(master, b"oMissing\r")
             read_until(b"Article not found")
-            os.write(master, b"\x1b[C")
+            os.write(master, b"f")
             read_until(b"Municipal building")
-            os.write(master, b"B")
+            os.write(master, b"b")
             read_until(b"Toronto is a city")
             os.write(master, b"oOntario\r")
             read_until(b"Province of Canada")
-            os.write(master, b"F")
+            os.write(master, b"f")
             read_until(b"No forward article")
             os.write(master, b"H")
             data = read_until(b"History 2/2")
