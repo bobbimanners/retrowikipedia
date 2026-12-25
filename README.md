@@ -1,4 +1,4 @@
-# RetroWiki 0.1
+# RetroWiki 0.2
 
 Offline Wikipedia from a Unix command prompt, for Linuxes old and new.
 One server holds a Kiwix ZIM file; each client is a small, portable C
@@ -88,7 +88,9 @@ as the next lookup. No interactive hyperlink browser yet.
 ### Display and pager
 
 - Terminal: detect width with TIOCGWINSZ (fallback COLUMNS, then 80).
-  Styled title and headings on recognized ANSI-compatible terminals.
+  Styled title, headings, facts, captions and references on recognized
+  ANSI-compatible terminals. Prose is capped at 112 columns, with smaller
+  or no margins on narrow screens.
   Locale determines UTF-8 vs ASCII. The client uses less or more, so
   Space / b / arrows / /search / n / q behave as in a man page with less.
 - Pipe/file: no ANSI, no pager, no fixed width; one line per text block
@@ -98,8 +100,14 @@ as the next lookup. No interactive hyperlink browser yet.
 - Width is negotiated once per request; a pager can rewrap narrower
   windows, but full server reflow after resizing needs a new request.
 - Paragraphs, headings, nested lists, captions, and simple tables/infobox
-  rows are supported. Table cells are pipe-separated (not a full table
-  layout engine). Images are not transmitted. Inline bold/italics and
+  rows are supported. Lead infoboxes follow the introductory prose.
+  Infobox labels and values line up at normal terminal widths (with hanging
+  indents); at widths below 45 columns they stack vertically. Other tables
+  use pipe-separated cells (not a full table layout engine). Pipe mode also
+  uses pipe-separated infobox cells. Captions are retained where identifiable;
+  map controls, navigation boxes and other UI debris are suppressed.
+  Inline punctuation and links stay together. Citation numbers are subdued
+  in ANSI mode. Images are not transmitted. Inline bold/italics and
   mathematical layout are future improvements.
 
 Overrides:
@@ -115,6 +123,35 @@ more if less isn't installed. NO_COLOR disables automatic color.
 LC_ALL=C forces the ASCII fallback (unless --utf8 is specified).
 --color can explicitly force styling even in a pipeline.
 
+### Colour themes
+
+    wiki --theme dark Toronto
+    wiki --theme light Toronto
+    wiki --theme classic Toronto
+    wiki --theme auto Toronto
+
+Or put this in your shell startup file:
+
+    export WIKI_THEME=classic
+
+The built-in themes use traditional 8-colour ANSI SGR sequences:
+
+| Theme | Body | Heading | Other |
+| --- | --- | --- | --- |
+| auto (default) | terminal defaults | bold / cyan title | dim citations, captions |
+| dark | white on black | bold white | subdued white |
+| light | black on white | bold black | subdued black |
+| classic | white on blue | yellow major headings | cyan subheadings, facts, references |
+
+The three explicit themes paint the background of the article lines,
+including margins, when width is known. The pager's own status line and
+unused area below the article remain under the pager/terminal's control.
+Actual RGB colours depend on the terminal palette. The dark and light theme names also accept white-on-black and
+black-on-white, respectively.
+Plain mode and redirected stdout ignore the theme unless --color is
+explicitly selected. The theme table lives in server.py (THEMES); no
+terminal palette is changed, and each output line ends with an SGR reset.
+
 ## Wire protocol (WIKI/1)
 
 Simple byte-counted TCP framing, designed for future CP/M, ProDOS, Mode 7
@@ -127,7 +164,9 @@ No field may contain tabs or newlines.
 
 - MODE: GET, PATH, SEARCH, TITLES, SUMMARY, CONTENTS, SECTION, RANDOM.
 - ENCODING: ASCII or UTF8.
-- STYLE: PLAIN or ANSI.
+- STYLE: PLAIN, ANSI (auto), ANSI-DARK, ANSI-LIGHT or ANSI-CLASSIC.
+  The three new styles require the v0.2 server. Existing v0.1 clients remain
+  compatible with the updated server.
 - WIDTH: 0 (unwrapped), or 10..512.
 - SECTION: empty except for SECTION.
 - QUERY: article title, archive path or search expression; empty for RANDOM.
@@ -165,13 +204,15 @@ search against your real archive. For another language/archive supply
 
 ## Status / next steps
 
-Version 0.1 deliberately limits itself to the Unix man-style viewer.
+Version 0.2 deliberately limits itself to the Unix man-style viewer.
 One archive per server; no authentication, session management, image
 conversion, interactive linked articles, or multi-archive selection yet.
 The renderer is intentionally server-side. New client display profiles
 and paginated fetch commands can be added without adding libzim or HTML
 parsing to those clients.
 
-The server uses the documented libzim Python API. At release, the
-development environment was unable to download the libzim wheel; real
-archive integration and testing on vintage Linux remain to be performed.
+The underlying libzim adapter is unchanged from v0.1, which was confirmed
+working against the user's Wikipedia ZIM. The new renderer has synthetic
+HTML/socket tests, including an actual pseudo-terminal test for detection
+and pager invocation. It has not been exercised here against the full
+Wikipedia archive or vintage Linux hardware.

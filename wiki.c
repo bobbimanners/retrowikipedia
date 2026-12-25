@@ -1,4 +1,4 @@
-/* RetroWiki v0.1, ISO C90 plus traditional Unix/POSIX socket facilities. */
+/* RetroWiki v0.2, ISO C90 plus traditional Unix/POSIX socket facilities. */
 #define _POSIX_C_SOURCE 200112L
 #define _DEFAULT_SOURCE
 #include <sys/types.h>
@@ -35,6 +35,7 @@ static void usage(FILE *out)
           "  -w, --width COLS   override wrap width (0 = unwrapped)\n"
           "  --ascii / --utf8   override encoding detection\n"
           "  --plain / --color  override formatting detection\n"
+          "  --theme NAME       auto, dark, light, classic (WIKI_THEME)\n"
           "  --no-pager         write directly to stdout\n"
           "  --help             this help\n"
           "  --                 end options\n", out);
@@ -43,6 +44,16 @@ static void usage(FILE *out)
 static int equal(const char *a, const char *b)
 {
     return strcmp(a, b) == 0;
+}
+
+/* The server owns palette definitions; the wire style is negotiated here. */
+static const char *theme_style(const char *name)
+{
+    if (!name || !*name || equal(name, "auto")) return "ANSI";
+    if (equal(name, "dark") || equal(name, "white-on-black")) return "ANSI-DARK";
+    if (equal(name, "light") || equal(name, "black-on-white")) return "ANSI-LIGHT";
+    if (equal(name, "classic")) return "ANSI-CLASSIC";
+    return NULL;
 }
 
 static int parse_number(const char *s, int *result)
@@ -137,7 +148,7 @@ static int send_all(int fd, const char *buf, size_t len)
 
 int main(int argc, char **argv)
 {
-    const char *host, *s, *mode, *section, *pager, *term;
+    const char *host, *s, *mode, *section, *pager, *term, *theme, *style;
     char query[MAX_REQUEST], request[MAX_REQUEST], header[80], buf[4096];
     int port, width, ascii, color, no_pager, tty, i, options, fd, err, paging;
     int status, use_pager, write_error;
@@ -154,6 +165,7 @@ int main(int argc, char **argv)
         fputs("wiki: invalid WIKI_PORT\n", stderr);
         return 2;
     }
+    theme = getenv("WIKI_THEME");
     tty = isatty(STDOUT_FILENO);
     term = getenv("TERM");
     ascii = !utf8_locale();
@@ -186,6 +198,10 @@ int main(int argc, char **argv)
             else if (equal(s, "--utf8")) ascii = 0;
             else if (equal(s, "--plain")) color = 0;
             else if (equal(s, "--color")) color = 1;
+            else if (equal(s, "--theme")) {
+                if (++i == argc) goto bad_args;
+                theme = argv[i];
+            }
             else if (equal(s, "--no-pager")) no_pager = 1;
             else if (equal(s, "-h") || equal(s, "--host")) {
                 if (++i == argc) goto bad_args;
@@ -215,8 +231,13 @@ int main(int argc, char **argv)
         !safe_field(query) || !safe_field(section) ||
         strlen(query) + strlen(section) + 80 >= sizeof(request))
         goto bad_args;
+    style = theme_style(theme);
+    if (!style) {
+        fputs("wiki: unknown theme; use auto, dark, light or classic\n", stderr);
+        return 2;
+    }
     sprintf(request, "WIKI/1\t%s\t%s\t%s\t%d\t",
-            mode, ascii ? "ASCII" : "UTF8", color ? "ANSI" : "PLAIN", width);
+            mode, ascii ? "ASCII" : "UTF8", color ? style : "PLAIN", width);
     strcat(request, section);
     strcat(request, "\t");
     strcat(request, query);

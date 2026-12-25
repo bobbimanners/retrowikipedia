@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RetroWiki v0.1: one bounded, read-only request per TCP connection."""
+"""RetroWiki v0.2: one bounded, read-only request per TCP connection."""
 import argparse
 import logging
 import re
@@ -25,6 +25,7 @@ class Block:
     kind: str
     text: str
     level: int = 0
+    cells: tuple = ()
 
 
 def clean(text):
@@ -74,42 +75,115 @@ def wrap(text, width):
     return out or [""]
 
 
+# Classes that are presentation rather than encyclopedic content. Match
+# complete class names rather than substrings (e.g. "map" in "maple").
+HIDE_CLASSES = {
+    "mw-editsection", "navbox", "vertical-navbox", "metadata", "noprint",
+    "mw-kartographer-map", "mw-kartographer-maplink", "mapframe",
+    "locmap", "locator-map", "maptable", "map-switcher", "switcher",
+    "switcher-label", "switcher-toggle", "mw-collapsible-toggle",
+    "mw-indicators", "sistersitebox", "portalbox", "shortdescription",
+    "mw-jump-link", "magnify", "mw-ui-button", "mw-interlanguage-selector",
+}
+INLINE_BREAK = {"br", "div", "p", "li", "dt", "dd", "tr", "td", "th",
+                "ul", "ol", "table", "section", "figure", "figcaption"}
+BLOCK_TAGS = INLINE_BREAK | {"blockquote", "pre", "hr", "h1", "h2", "h3",
+                             "h4", "h5", "h6", "dl", "article", "main", "body"}
+MEDIA = {"img", "svg", "audio", "video", "object", "iframe"}
+CITATION = re.compile(r"\[(?:\d+(?:\s*[,–-]\s*\d+)*|[a-z])\]")
+
+
+def classes(el):
+    return set(el.get("class", "").split())
+
+
+def inline(el, skip=()):
+    """Keep inline siblings and punctuation together, but separate blocks."""
+    if not isinstance(el.tag, str) or el.tag in MEDIA or el.tag in skip:
+        return ""
+    if el.tag == "math":
+        return el.get("alttext") or el.text_content()
+    parts = [el.text or ""]
+    previous = None
+    for child in el:
+        tag = child.tag
+        if (previous is not None and previous.tag == "a" and tag == "a"
+                and not previous.tail):
+            left, right = inline(previous).rstrip(), inline(child).lstrip()
+            if left and right and left[-1].isalnum() and right[0].isalnum():
+                parts.append(" ")
+        if tag in INLINE_BREAK:
+            parts.append(" ")
+        parts.append(inline(child, skip))
+        if tag in INLINE_BREAK:
+            parts.append(" ")
+        parts.append(child.tail or "")
+        previous = child
+    return "".join(parts)
+
+
 def article_blocks(source):
     root = html.fromstring(source)
-    for el in root.xpath(
-        '//script|//style|//noscript|//nav|//button|//input|'
-        '//*[contains(concat(" ",normalize-space(@class)," ")," mw-editsection ")'
-        ' or contains(concat(" ",normalize-space(@class)," ")," navbox ")'
-        ' or contains(concat(" ",normalize-space(@class)," ")," metadata ")'
-        ' or contains(concat(" ",normalize-space(@class)," ")," noprint ")'
-        ' or @id="toc" or @hidden or @aria-hidden="true"]'
-    ):
-        if el.getparent() is not None:
-            el.drop_tree()
+    for el in list(root.iter()):
+        if not isinstance(el.tag, str):
+            continue
+        if (el.tag in ("script", "style", "noscript", "nav", "button", "input")
+                or classes(el) & HIDE_CLASSES or el.get("id") == "toc"
+                or el.get("hidden") is not None or el.get("aria-hidden") == "true"
+                or re.search(r"(?:^|;)\s*display\s*:\s*none\b",
+                             el.get("style", ""), re.I)):
+            if el.getparent() is not None:
+                el.drop_tree()
 
-    # Kiwix editions use different HTML wrappers. Prefer the article body.
-    bodies = root.xpath('//*[@id="mw-content-text"]//*[contains(concat(" ",normalize-space(@class)," ")," mw-parser-output ")]')
+    bodies = root.xpath('//*[contains(concat(" ",normalize-space(@class)," ")," mw-parser-output ")]')
     if not bodies:
-        bodies = root.xpath('//*[@id="mw-content-text"]|//article|//main|//body')
+        # Prioritize inner article wrappers over the enclosing HTML body.
+        for selector in ('//*[@id="mw-content-text"]', '//article', '//main', '//body'):
+            bodies = root.xpath(selector)
+            if bodies:
+                break
     if bodies:
         root = bodies[0]
     blocks = []
 
-    def emit(kind, text, level=0):
+    def emit(kind, text="", level=0, cells=()):
         text = clean(text)
-        if text:
-            blocks.append(Block(kind, text, level))
+        cells = tuple(clean(c) for c in cells)
+        if text or any(cells):
+            blocks.append(Block(kind, text, level, cells))
 
-    def inline(el):
-        # itertext preserves words spanning inline markup; add spaces for br.
-        return "".join(el.itertext())
+    def table(el):
+        info = bool(classes(el) & {"infobox", "infobox_v2", "infobox_v3"})
+        for row in el.xpath("./caption|./tr|./thead/tr|./tbody/tr|./tfoot/tr"):
+            if row.tag == "caption":
+                emit("infohead" if info else "caption", inline(row))
+                continue
+            children = [c for c in row if c.tag in ("th", "td")]
+            if info and (classes(row) & {"infobox-image", "infobox-map"} or
+                         any(classes(c) & {"infobox-image", "infobox-map"}
+                             for c in children)):
+                # Keep meaningful explicit captions, never the concatenation
+                # of image alternatives, map buttons and decorative labels.
+                for cap in row.xpath('.//figcaption|.//*[contains(concat(" ",normalize-space(@class)," ")," infobox-caption ")]'):
+                    emit("infocaption", inline(cap))
+                continue
+            cells = [clean(inline(c, skip=("table",))) for c in children]
+            if not any(cells):
+                continue
+            if info and len(cells) == 1:
+                emit("infohead" if children[0].tag == "th" or
+                     "infobox-header" in classes(children[0]) else "infonote", cells[0])
+            else:
+                emit("info" if info else "table", cells=cells)
 
     def walk(el, depth=0):
         if not isinstance(el.tag, str):
             return
-        tag = el.tag.lower()
+        tag, cls = el.tag.lower(), classes(el)
         if re.fullmatch(r"h[1-6]", tag):
             emit("heading", inline(el), int(tag[1]))
+        elif "hatnote" in cls or "dablink" in cls or el.get("role") == "note":
+            emit("note", inline(el))
         elif tag == "p":
             emit("paragraph", inline(el))
         elif tag in ("ul", "ol"):
@@ -118,71 +192,176 @@ def article_blocks(source):
                 if child.tag != "li":
                     continue
                 n += 1
-                parts = [child.text or ""]
-                for c in child:
-                    if c.tag not in ("ul", "ol"):
-                        parts.append(inline(c))
-                    parts.append(c.tail or "")
                 prefix = ("%d. " % n) if tag == "ol" else "* "
-                emit("list", prefix + "".join(parts), depth)
+                emit("list", prefix + inline(child, skip=("ul", "ol")), depth)
                 for c in child:
                     if c.tag in ("ul", "ol"):
                         walk(c, depth + 1)
         elif tag == "table":
-            for row in el.xpath("./caption|./tr|./thead/tr|./tbody/tr|./tfoot/tr"):
-                if row.tag == "caption":
-                    emit("caption", inline(row))
-                else:
-                    cells = [clean(inline(c)) for c in row if c.tag in ("th", "td")]
-                    if cells:
-                        emit("table", " | ".join(cells))
-        elif tag in ("figcaption", "caption"):
+            table(el)
+        elif tag in ("figcaption", "caption") or cls & {"thumbcaption", "gallerytext"}:
             emit("caption", inline(el))
-        elif tag == "figure":
-            for c in el.xpath(".//figcaption"):
+        elif tag == "figure" or "thumb" in cls:
+            for c in el.xpath('.//figcaption|.//*[contains(concat(" ",normalize-space(@class)," ")," thumbcaption ")]'):
                 walk(c, depth)
         elif tag in ("dt", "dd"):
             emit("paragraph", inline(el))
         elif tag in ("pre", "blockquote"):
             for line in inline(el).splitlines():
                 emit("quote", line)
-        elif tag in ("img", "svg", "math", "audio", "video"):
+        elif tag in MEDIA:
             return
         else:
-            if el.text and clean(el.text):
-                emit("paragraph", el.text)
+            # A generic container can mix inline and block children. Flush
+            # only at block boundaries: <div>See <a>Toronto</a>.</div> is one
+            # paragraph rather than three separate fragments.
+            pending = [el.text or ""]
             for child in el:
-                walk(child, depth)
-                if child.tail and clean(child.tail):
-                    emit("paragraph", child.tail)
+                if (child.tag in BLOCK_TAGS and child.tag != "br") or (
+                        isinstance(child.tag, str) and classes(child) &
+                        {"hatnote", "dablink", "thumb", "thumbcaption", "gallerytext"}):
+                    emit("paragraph", "".join(pending))
+                    pending = []
+                    walk(child, depth)
+                else:
+                    if child.tag == "br":
+                        pending.append(" ")
+                    pending.append(inline(child))
+                pending.append(child.tail or "")
+            emit("paragraph", "".join(pending))
 
-    for br in root.xpath(".//br"):
-        br.tail = " " + (br.tail or "")
     walk(root)
     return blocks
 
 
-def render(blocks, encoding, style, width):
-    lines = []
-    for block in blocks:
-        text = ascii_text(block.text) if encoding == "ASCII" else block.text
-        if style == "ANSI" and block.kind == "heading" and block.level <= 2:
-            text = text.upper()
-        indent = min(block.level * 2, 8) if block.kind == "list" else 0
-        if width:
-            indent = min(indent, max(0, width - 8))
-        rows = wrap(text, max(1, width - indent) if width else 0)
-        sgr = {"title": "1;36", "heading": "1", "caption": "2",
-               "quote": "3"}.get(block.kind)
-        for row in rows:
-            row = " " * indent + row
-            if style == "ANSI" and sgr:
-                row = "\x1b[" + sgr + "m" + row + "\x1b[0m"
-            lines.append(row)
-        if block.kind not in ("list", "table"):
-            lines.append("")
-    return ("\n".join(lines).rstrip() + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
+# All roles use standard ANSI SGR (no truecolor or terminal palette changes).
+# The first two fields are background and normal foreground. Auto leaves the
+# terminal's own background/foreground alone.
+THEMES = {
+    "ANSI": {"base": "0", "title": "1;36", "heading": "1", "subheading": "1",
+             "label": "1", "citation": "2", "note": "2", "caption": "2",
+             "quote": "3"},
+    "ANSI-DARK": {"base": "0;37;40", "title": "1;37;40", "heading": "1;37;40",
+                  "subheading": "1;37;40", "label": "1;37;40",
+                  "citation": "2;37;40", "note": "2;37;40",
+                  "caption": "2;37;40", "quote": "37;40"},
+    "ANSI-LIGHT": {"base": "0;30;47", "title": "1;30;47", "heading": "1;30;47",
+                   "subheading": "1;30;47", "label": "1;30;47",
+                   "citation": "2;30;47", "note": "2;30;47",
+                   "caption": "2;30;47", "quote": "30;47"},
+    "ANSI-CLASSIC": {"base": "0;37;44", "title": "1;33;44", "heading": "1;33;44",
+                     "subheading": "1;36;44", "label": "36;44",
+                     "citation": "36;44", "note": "36;44",
+                     "caption": "36;44", "quote": "37;44"},
+}
 
+
+def render(blocks, encoding, style, width):
+    theme = THEMES.get(style)
+    explicit = theme is not None and style != "ANSI"
+    # Cap prose on wide terminals and provide man-style margins. The width
+    # remains a hard bound, including margins, on tiny retro displays.
+    measure = min(width, 112) if width else 0
+    margin = 4 if measure >= 70 else 2 if measure >= 40 else 0
+    lines = []
+
+    def convert(text):
+        return ascii_text(text) if encoding == "ASCII" else text
+
+    def sgr(role):
+        # Reset attributes first, otherwise dim/bold leaks into body text.
+        code = theme.get(role, theme["base"])
+        return "\x1b[" + (code if code.startswith("0") else "0;" + code) + "m"
+
+    def line(text="", role="base", indent=0, label_length=0):
+        plain = " " * indent + text
+        if theme:
+            def cite(text, base_role):
+                return CITATION.sub(lambda m: sgr("citation") + m.group() +
+                                    sgr(base_role), text)
+            body = cite(plain, role)
+            if label_length:
+                start = indent
+                stop = start + label_length
+                body = (plain[:start] + sgr("label") + cite(plain[start:stop], "label") +
+                        sgr(role) + cite(plain[stop:], role))
+            if explicit and width:
+                body += " " * max(0, width - columns(plain))
+            plain = sgr(role) + body + "\x1b[0m"
+        lines.append(plain)
+
+    def text_rows(text, role="base", indent=0, continuation=None):
+        if measure:
+            indent = min(indent, max(0, measure - 8))
+        if continuation is None:
+            continuation = indent
+        if not measure:
+            line(text, role, indent)
+            return
+        # Use the smaller available width for hanging indents; avoids
+        # overshooting the requested width on all continuation lines.
+        for j, row in enumerate(wrap(text, max(1, measure - max(indent, continuation)))):
+            line(row, role, indent if j == 0 else continuation)
+
+    # Keep a consistent info label column for the article; limit wide labels
+    # and switch to vertical presentation on 22/40-column terminals.
+    label_width = min(26, max(8, measure // 3),
+                      max((columns(convert(b.cells[0])) for b in blocks
+                           if b.kind == "info" and b.cells), default=8))
+    previous = None
+    for block in blocks:
+        kind, text = block.kind, convert(block.text)
+        if kind.startswith("info") and (not previous or not previous.startswith("info")):
+            if lines and previous not in ("paragraph", "title", "heading", "note", "caption"):
+                line()
+            if width:
+                text_rows("QUICK FACTS", "heading")
+                line()
+        elif previous and previous.startswith("info") and not kind.startswith("info"):
+            line()
+        if kind in ("info", "table"):
+            cells = [convert(c) for c in block.cells]
+            if not width:
+                line(" | ".join(cells) if cells else text)
+            elif kind == "info" and len(cells) >= 2:
+                label, value = cells[0], " | ".join(cells[1:])
+                if measure < 45 or columns(label) > label_width:
+                    text_rows(label + ":", "label", margin)
+                    text_rows(value, "base", margin + 2)
+                else:
+                    head = label + " " * (label_width - columns(label)) + "  "
+                    wrap_width = max(1, measure - margin - label_width - 2)
+                    for j, row in enumerate(wrap(value, wrap_width)):
+                        line((head if j == 0 else " " * columns(head)) + row,
+                             "base", margin, len(label) if j == 0 else 0)
+            else:
+                text_rows(" | ".join(cells) if cells else text, "base", margin)
+        elif kind in ("infohead", "infonote", "infocaption"):
+            text_rows(text, "subheading" if kind == "infohead" else
+                      "caption" if kind == "infocaption" else "base", margin)
+        elif kind == "title":
+            text_rows(text, "title")
+            if width:
+                line("=" * min(measure, max(12, columns(text))), "title")
+            line()
+        elif kind == "heading":
+            major = block.level <= 2
+            text_rows(text.upper() if major and width else text,
+                      "heading" if major else "subheading", 0 if major else margin // 2)
+            line()
+        elif kind == "list":
+            indent = (margin if width else 0) + min(block.level * 2, 8)
+            text_rows(text, "base", indent, min(indent + 2, max(0, measure - 8)) if width else indent)
+        else:
+            role = kind if kind in ("caption", "quote", "note") else "base"
+            text_rows(text, role, margin if width else 0)
+            line()
+        previous = kind
+    # Do not use rstrip() on coloured lines: trailing SGR/background padding
+    # is deliberate. Drop only the trailing separator for ordinary text.
+    if not theme:
+        return ("\n".join(lines).rstrip() + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
+    return ("\n".join(lines) + "\n").encode("ascii" if encoding == "ASCII" else "utf-8")
 
 class ZimBackend:
     def __init__(self, filename):
@@ -271,7 +450,7 @@ def process(backend, request):
     _, mode, encoding, style, width, section, query = fields
     if mode not in ("GET", "PATH", "SEARCH", "TITLES", "SUMMARY", "CONTENTS", "SECTION", "RANDOM"):
         raise RequestError("Unknown operation")
-    if encoding not in ("ASCII", "UTF8") or style not in ("PLAIN", "ANSI"):
+    if encoding not in ("ASCII", "UTF8") or style not in ("PLAIN", *THEMES):
         raise RequestError("Unknown format")
     if not width.isdecimal() or int(width) not in range(0, 513) or 0 < int(width) < 10:
         raise RequestError("Width must be 0 or 10..512")
@@ -316,6 +495,12 @@ def process(backend, request):
                         if blocks[i].kind == "heading" and blocks[i].level <= level),
                        len(blocks))
             blocks = blocks[start:end]
+        if mode in ("GET", "PATH", "RANDOM"):
+            boundary = next((i for i, b in enumerate(blocks) if b.kind == "heading"), len(blocks))
+            lead = blocks[:boundary]
+            facts = [b for b in lead if b.kind.startswith("info") and
+                     not (b.kind in ("infohead", "infonote") and b.text.casefold() == title.casefold())]
+            blocks = [b for b in lead if not b.kind.startswith("info")] + facts + blocks[boundary:]
         blocks.insert(0, Block("title", clean(title)))
     data = render(blocks, encoding, style, width)
     if len(data) > MAX_RESPONSE:

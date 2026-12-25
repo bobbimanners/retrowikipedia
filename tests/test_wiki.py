@@ -1,4 +1,10 @@
 import os
+import re
+import pty
+import fcntl
+import struct
+import termios
+import errno
 import socket
 import subprocess
 import threading
@@ -7,10 +13,17 @@ import unittest
 import server
 
 ARTICLE = """<!doctype html><html><head><title>Test</title></head>
-<body><main><h1>Toronto</h1><table class="infobox">
-<tr><th>Province</th><td>Ontario</td></tr></table>
+<body><main><h1>Toronto</h1>
+<div class="hatnote" role="note">For other uses, see <a>Toronto (disambiguation)</a>.</div>
+<table class="infobox">
+<tr><th class="infobox-above" colspan="2">Toronto</th></tr>
+<tr><td class="infobox-image" colspan="2"><img alt="City picture"><div class="infobox-caption">An actual photo caption.</div><div class="switcher">Show map of Canada</div></td></tr>
+<tr><th>Province</th><td>Ontario</td></tr>
+<tr><th>Communities</th><td><ul><li><a>East York</a></li><li><a>Etobicoke</a></li><li><a>North York</a></li></ul></td></tr>
+<tr><th>Government</th><td>A single-tier municipality with a long description that will wrap on an ordinary terminal.</td></tr>
+</table>
 <p>Toronto is a city — café, 2°C. <b>City Hall</b>
-is downtown.<br>Next line.</p>
+is downtown.<sup class="reference">[1]</sup><br>Next line.</p>
 <h2>History<span class="mw-editsection">[edit]</span></h2>
 <p>Early history.</p><h3>Settlement</h3><p>More history.</p>
 <h2>Geography</h2><p>Lake Ontario.</p>
@@ -68,10 +81,75 @@ class Integration(unittest.TestCase):
         p = self.wiki("--utf8", "--color", "-w", "22", "Toronto")
         self.assertEqual(p.returncode, 0)
         self.assertIn("café".encode(), p.stdout)
-        self.assertIn(b"\x1b[1m", p.stdout)
-        import re
+        self.assertIn(b"\x1b[0;1m", p.stdout)
         plain = re.sub(rb"\x1b\[[0-9;]*m", b"", p.stdout).decode()
         self.assertTrue(all(server.columns(x) <= 22 for x in plain.splitlines()))
+
+    def test_extraction_and_order(self):
+        p = self.wiki("Toronto")
+        self.assertIn(b"For other uses, see Toronto (disambiguation).", p.stdout)
+        self.assertIn(b"East York Etobicoke North York", p.stdout)
+        self.assertIn(b"An actual photo caption.", p.stdout)
+        self.assertNotIn(b"Show map of Canada", p.stdout)
+        self.assertLess(p.stdout.index(b"City Hall"), p.stdout.index(b"Province | Ontario"))
+        self.assertLess(p.stdout.index(b"Province | Ontario"), p.stdout.index(b"History"))
+        self.assertNotIn(b"\x1b", self.wiki("--theme", "classic", "Toronto").stdout)
+
+    def test_themes(self):
+        for theme, base in (("dark", "37;40"), ("light", "30;47"),
+                            ("classic", "37;44")):
+            p = self.wiki("--color", "--theme", theme, "-w", "80", "Toronto")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn((";"+base+"m").encode(), p.stdout)
+            stripped = re.sub(rb"\x1b\[[0-9;]*m", b"", p.stdout).decode()
+            self.assertTrue(all(server.columns(x) == 80 for x in stripped.splitlines()))
+        p = self.wiki("--theme", "classic", "--color", "-w", "80", "Toronto")
+        self.assertIn(b"\x1b[0;1;33;44m", p.stdout)
+        self.assertIn(b"\x1b[0;36;44m[1]", p.stdout)
+        self.assertEqual(self.wiki("--theme", "bad", "Toronto").returncode, 2)
+        p = self.wiki("--theme", "classic", "--plain", "-w", "80", "Toronto")
+        self.assertNotIn(b"\x1b", p.stdout)
+
+    def test_responsive(self):
+        for width in (10, 22, 40, 80, 200):
+            p = self.wiki("--plain", "-w", str(width), "Toronto")
+            self.assertEqual(p.returncode, 0)
+            lines = p.stdout.decode().splitlines()
+            self.assertTrue(all(server.columns(x) <= min(width, 112) for x in lines), lines)
+            if width >= 70:
+                self.assertTrue(any(l.startswith("    Province") and l.endswith("Ontario") for l in lines))
+                self.assertTrue(any(l.startswith("    Toronto is a city") for l in lines))
+            if width == 22:
+                self.assertIn("Province:", lines)
+                self.assertIn("  Ontario", lines)
+
+    def test_tty_detection_and_pager(self):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 40, 0, 0))
+        env = dict(self.env, TERM="xterm", WIKI_THEME="classic", WIKI_PAGER="cat")
+        env.pop("NO_COLOR", None)
+        child = subprocess.Popen(["./wiki", "Toronto"], env=env,
+                                 stdout=slave, stderr=subprocess.PIPE)
+        os.close(slave)
+        data = bytearray()
+        try:
+            while True:
+                try:
+                    b = os.read(master, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not b:
+                    break
+                data.extend(b)
+        finally:
+            os.close(master)
+        self.assertEqual(child.wait(timeout=5), 0, child.stderr.read())
+        child.stderr.close()
+        self.assertIn(b"\x1b[0;1;33;44m", data)
+        plain = re.sub(rb"\x1b\[[0-9;]*m", b"", data).decode()
+        self.assertTrue(all(server.columns(x) == 40 for x in plain.splitlines()))
 
     def test_summary(self):
         p = self.wiki("-S", "Toronto")
