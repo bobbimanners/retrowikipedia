@@ -7,6 +7,12 @@ and DHGR memory layout are adapted from the user's RetroMap Apple II client
 (see LICENSE for its GPL-3.0 license). No additional network stack, image
 decoder, floating-point image processing, or whole-article allocation.
 
+<p align="center">
+  <img src="../Images/IMG_5574.jpg" alt="Apple //e Screenshot 1" width="30%">
+  <img src="../Images/IMG_5575.jpg" alt="Apple //e Screenshot 1" width="30%">
+  <img src="../Images/IMG_5576.jpg" alt="Apple //e Screenshot 1" width="30%">
+</p>
+
 ## Build
 
 Use the same LLVM-MOS SDK installation as RetroMap:
