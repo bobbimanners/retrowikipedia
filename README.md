@@ -32,6 +32,10 @@ alongside kiwix-serve because the two programs read the same ZIM file.
 
 ## Client (modern or ancient Linux)
 
+<p align="center">
+   <img src="Images/x11-desktop.jpg" alt="X11 Desktop" width="80%">
+</p>
+
 Requires a C compiler, make and ordinary Unix sockets/termios. The pager
 is now built in. No less, libzim, Python, ncurses, or other
 third-party libraries needed. Build **on each target machine**; the binary
