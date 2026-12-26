@@ -1,0 +1,4 @@
+#!/bin/bash
+
+sudo ./server.py --bind 0.0.0.0 /data/wikipedia/wikipedia_en_all_maxi_2026-08.zim 
+
