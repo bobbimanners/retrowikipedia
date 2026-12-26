@@ -33,7 +33,7 @@ alongside kiwix-serve because the two programs read the same ZIM file.
 ## Client (modern or ancient Linux)
 
 <p align="center">
-   <img src="Images/x11-desktop.jpg" alt="X11 Desktop" width="80%">
+   <img src="Images/x11-desktop.png" alt="X11 Desktop" width="80%">
 </p>
 
 Requires a C compiler, make and ordinary Unix sockets/termios. The pager
